@@ -17,6 +17,7 @@ import {
   runHomeworkTests,
 } from './src/lib/homeworkTests.ts';
 import { normalizeChecks } from './src/lib/homeworkChecks.ts';
+import { buildLessonExport, safeFileName } from './src/lib/lessonExport.ts';
 
 // JWT secret — required in all environments
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -39,6 +40,17 @@ const SESSION_COOKIE_OPTIONS = {
 const uploadsDir = path.resolve(process.cwd(), 'uploads');
 if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
+}
+
+// Reads one file from the public uploads folder for the lesson export.
+function readUploadFile(fileName: string): Buffer | null {
+  const full = path.resolve(uploadsDir, path.basename(fileName));
+  if (!full.startsWith(uploadsDir + path.sep)) return null;
+  try {
+    return fs.statSync(full).isFile() ? fs.readFileSync(full) : null;
+  } catch {
+    return null;
+  }
 }
 
 // ─── Widget files storage ─────────────────────────────────────────────
@@ -1820,6 +1832,62 @@ async function startServer() {
     db.prepare('DELETE FROM group_building_visibility WHERE buildingId = ?').run(id);
     db.prepare('DELETE FROM buildings WHERE id = ?').run(id);
     res.json({ success: true });
+  });
+
+  // ─── Lesson export (Teacher) ─────────────────────────────────────
+  // Download a lesson as an Obsidian note: <Title>/<Title>.md + images/ (+ files/).
+  // A building export puts one such folder per lesson into a single zip.
+
+  const exportProjectRow = (projectId: number | string) => {
+    const project = db.prepare('SELECT p.*, b.name as buildingName FROM projects p LEFT JOIN buildings b ON p.buildingId = b.id WHERE p.id = ?').get(projectId) as any;
+    if (!project) return null;
+    try { project.tags = JSON.parse(project.tags); } catch { project.tags = []; }
+    const segments = db.prepare('SELECT title, content, quizzes, isPublished FROM project_segments WHERE projectId = ? ORDER BY orderIndex ASC').all(project.id) as any[];
+    return buildLessonExport(project, segments, readUploadFile);
+  };
+
+  const sendZip = (res: Response, zip: AdmZip, fileName: string) => {
+    res.attachment(`${fileName}.zip`);
+    res.type('application/zip');
+    res.send(zip.toBuffer());
+  };
+
+  app.get('/api/projects/:id/export', authMiddleware, teacherOnly, (req: AuthRequest, res: Response) => {
+    const lesson = exportProjectRow(req.params.id);
+    if (!lesson) {
+      res.status(404).json({ success: false, message: 'Projekt nicht gefunden' });
+      return;
+    }
+    const zip = new AdmZip();
+    for (const file of lesson.files) zip.addFile(`${lesson.folderName}/${file.path}`, file.data);
+    if (lesson.warnings.length) {
+      zip.addFile(`${lesson.folderName}/WARNUNGEN.txt`, Buffer.from(lesson.warnings.join('\n') + '\n', 'utf8'));
+    }
+    sendZip(res, zip, lesson.folderName);
+  });
+
+  app.get('/api/buildings/:id/export', authMiddleware, teacherOnly, (req: AuthRequest, res: Response) => {
+    const building = db.prepare('SELECT * FROM buildings WHERE id = ?').get(req.params.id) as any;
+    if (!building) {
+      res.status(404).json({ success: false, message: 'Gebäude nicht gefunden' });
+      return;
+    }
+    const projectIds = (db.prepare('SELECT id FROM projects WHERE buildingId = ? ORDER BY orderIndex ASC, id ASC').all(building.id) as any[]).map(r => r.id);
+    const zip = new AdmZip();
+    const used = new Set<string>();
+    const warnings: string[] = [];
+    projectIds.forEach((pid, index) => {
+      const lesson = exportProjectRow(pid);
+      if (!lesson) return;
+      // Number the folders so they sort in course order.
+      let folder = `${String(index + 1).padStart(2, '0')} ${lesson.folderName}`;
+      for (let i = 2; used.has(folder.toLowerCase()); i++) folder = `${String(index + 1).padStart(2, '0')} ${lesson.folderName} (${i})`;
+      used.add(folder.toLowerCase());
+      for (const file of lesson.files) zip.addFile(`${folder}/${file.path}`, file.data);
+      warnings.push(...lesson.warnings.map(w => `${folder}: ${w}`));
+    });
+    if (warnings.length) zip.addFile('WARNUNGEN.txt', Buffer.from(warnings.join('\n') + '\n', 'utf8'));
+    sendZip(res, zip, safeFileName(building.name, `Gebaeude-${building.id}`));
   });
 
   // ─── Projects CRUD (Teacher) ─────────────────────────────────────

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { Plus, Edit2, Trash2, Lock, Unlock, GripVertical, FlaskConical, X, CheckCircle2, Save } from 'lucide-react';
+import { Plus, Edit2, Trash2, Lock, Unlock, GripVertical, FlaskConical, X, CheckCircle2, Save, Download } from 'lucide-react';
 import ProjectEditor from '../components/ProjectEditor';
 import { authFetch } from '../App';
 import type { Project, Building, ProjectSegment, HomeworkCheck, ProjectType, LessonDisplay, AssignmentOverviewProject } from '../types';
@@ -490,7 +490,17 @@ export default function ProjectsTab() {
                                 {/* Building header row */}
                                 <tr className="bg-orange-100/60 border-b border-orange-200">
                                     <td colSpan={6} className="px-4 py-2 text-xs font-bold uppercase tracking-wider text-orange-700">
-                                        🏢 {building.name}
+                                        <div className="flex items-center justify-between gap-2">
+                                            <span>🏢 {building.name}</span>
+                                            <a
+                                                href={`/api/buildings/${building.id}/export`}
+                                                download
+                                                className="flex items-center gap-1 rounded-lg border border-orange-200 bg-white px-2 py-1 text-[11px] font-bold normal-case tracking-normal text-orange-700 shadow-sm transition-colors hover:bg-orange-50"
+                                                title={t.downloadBuildingHint}
+                                            >
+                                                <Download size={14} /> {t.downloadBuilding}
+                                            </a>
+                                        </div>
                                     </td>
                                 </tr>
                                 {bProjects.map((project, index) => {
@@ -588,6 +598,14 @@ export default function ProjectsTab() {
                                                 >
                                                     <Edit2 size={18} />
                                                 </button>
+                                                <a
+                                                    href={`/api/projects/${project.id}/export`}
+                                                    download
+                                                    className="p-2 bg-stone-50 text-stone-600 border border-stone-200 rounded-lg hover:bg-stone-100 transition-colors shadow-sm"
+                                                    title={t.downloadProject}
+                                                >
+                                                    <Download size={18} />
+                                                </a>
                                                 <button
                                                     onClick={() => handleDeleteProject(project.id)}
                                                     className="p-2 bg-red-50 text-red-600 border border-red-200 rounded-lg hover:bg-red-100 transition-colors shadow-sm"
@@ -672,6 +690,9 @@ export default function ProjectsTab() {
                                     >
                                         <Edit2 size={18} />
                                     </button>
+                                    <a href={`/api/projects/${project.id}/export`} download className="p-2 bg-stone-50 text-stone-600 border border-stone-200 rounded-lg hover:bg-stone-100 transition-colors shadow-sm" title={t.downloadProject}>
+                                        <Download size={18} />
+                                    </a>
                                     <button onClick={() => handleDeleteProject(project.id)} className="p-2 bg-red-50 text-red-600 border border-red-200 rounded-lg hover:bg-red-100 transition-colors shadow-sm">
                                         <Trash2 size={18} />
                                     </button>

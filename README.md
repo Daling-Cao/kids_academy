@@ -97,6 +97,19 @@ Interactive versions are stored as widgets of kind `lesson` (`widgets.kind`), so
 
 Because the sandbox has no same-origin access, an interactive page must not rely on `localStorage`/cookies, on reading the parent page, or on opening popups (`target="_blank"` links do nothing).
 
+## 📦 Exporting lessons (Markdown + images)
+
+In the teacher tab *Projekte* every lesson has a download button, and every building header has *Alle Projekte herunterladen*. Both return a `.zip` in Obsidian format:
+
+```
+01 Lesson title/
+  Lesson title.md     # frontmatter, # title, one ## chapter per segment, quiz at the end
+  images/bild-01.png  # pictures from the article (uploads and pasted base64 images)
+  files/…             # linked uploads such as .sb3 files
+```
+
+The note uses the format of the `interactive-lesson-creator` skill (bold numbered questions with `A.`–`D.` options and a foldable `> [!question]-` solutions callout), so an exported lesson can be turned into an interactive version directly. Pictures that could not be resolved are listed in `WARNUNGEN.txt`. Routes: `GET /api/projects/:id/export` and `GET /api/buildings/:id/export` (teacher only).
+
 ## 🚢 Deployment
 
 For production deployment on a VPS (e.g., IONOS) using Nginx and PM2, please refer to the detailed [DEPLOY.md](./DEPLOY.md) guide.

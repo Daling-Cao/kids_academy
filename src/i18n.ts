@@ -153,6 +153,9 @@ const translations = {
     reorderProject: 'Reihenfolge ändern',
     editProject: 'Projekt bearbeiten',
     deleteProject: 'Projekt löschen',
+    downloadProject: 'Als Markdown + Bilder herunterladen (Obsidian, .zip)',
+    downloadBuilding: 'Alle Projekte herunterladen',
+    downloadBuildingHint: 'Alle Projekte dieses Gebäudes als Markdown + Bilder herunterladen (Obsidian, .zip)',
     
     // Teacher - Students
     addStudent: 'Schüler registrieren',
