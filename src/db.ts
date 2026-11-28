@@ -118,6 +118,19 @@ db.exec(`
     orderIndex INTEGER NOT NULL
   );
 
+  -- Wrong quiz tries per question, kept on the server so a reload cannot wipe
+  -- them. kind 'segment' → refId is a segment id (article quiz, question = index);
+  -- kind 'interactive' → refId is a project id (question = id the page reports).
+  CREATE TABLE IF NOT EXISTS quiz_wrong_answers (
+    userId INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    refId INTEGER NOT NULL,
+    question TEXT NOT NULL,
+    wrong INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (userId, kind, refId, question),
+    FOREIGN KEY (userId) REFERENCES users(id) ON DELETE CASCADE
+  );
+
   CREATE TABLE IF NOT EXISTS coin_transactions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     userId INTEGER NOT NULL,

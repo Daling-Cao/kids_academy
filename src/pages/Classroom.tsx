@@ -11,6 +11,7 @@ import AssignmentPanel from '../components/AssignmentPanel';
 import AskTeacherDialog from '../components/AskTeacherDialog';
 import type { User, Project, Quiz, HomeworkStatus, AssignmentSubmission } from '../types';
 import { useI18n } from '../i18n';
+import { isQuizCorrect } from '../lib/quizScoring';
 
 export default function Classroom({ user }: { user: User }) {
   const { t } = useI18n();
@@ -37,7 +38,14 @@ export default function Classroom({ user }: { user: User }) {
   const [interactiveQuizDone, setInteractiveQuizDone] = useState(false);
   // Set once the page reports its reading position; null means it never does.
   const [interactiveAtEnd, setInteractiveAtEnd] = useState<boolean | null>(null);
-  const interactiveWrong = useRef<Record<string, number>>({});
+  // Quiz reports and completions go to the server one after another, so a
+  // completion is only judged once every wrong try before it has been counted.
+  const quizQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const enqueue = <T,>(fn: () => Promise<T>): Promise<T> => {
+    const next = quizQueue.current.then(fn, fn);
+    quizQueue.current = next.catch(() => undefined);
+    return next;
+  };
   // Replaying a finished lesson: bumping the key reloads the iframe with a clean slate.
   const [replayKey, setReplayKey] = useState(0);
   // Completed article segments the student chose to practice again.
@@ -56,7 +64,6 @@ export default function Classroom({ user }: { user: User }) {
     setInteractiveHasQuiz(false);
     setInteractiveQuizDone(false);
     setInteractiveAtEnd(null);
-    interactiveWrong.current = {};
     setReplayKey(0);
     setPracticeSegs({});
   }, [id]);
@@ -75,18 +82,14 @@ export default function Classroom({ user }: { user: User }) {
         setInteractiveHasQuiz(true);
       } else if (m.type === 'answer') {
         setInteractiveHasQuiz(true);
-        if (!m.correct) {
-          const key = String(m.id ?? '');
-          interactiveWrong.current[key] = (interactiveWrong.current[key] || 0) + 1;
-        }
+        // The server counts wrong tries (same rule as the article quiz: a
+        // question that needed two wrong tries means no coin for this lesson).
+        if (!completedRef.current) reportInteractiveAnswerRef.current(!!m.correct, String(m.id ?? ''));
       } else if (m.type === 'finished') {
         setInteractiveHasQuiz(true);
         setInteractiveQuizDone(true);
         if (completedRef.current) return;
-        // Same rule as the article quiz: a question that needed two wrong
-        // tries means no coin for this lesson.
-        const penalty = (Object.values(interactiveWrong.current) as number[]).some(n => n >= 2);
-        handleCompleteProjectRef.current(penalty);
+        handleCompleteProjectRef.current();
       }
     };
     window.addEventListener('message', onMessage);
@@ -118,17 +121,19 @@ export default function Classroom({ user }: { user: User }) {
         if (progressData?.segmentProgress) {
           setSegmentProgress(progressData.segmentProgress);
         }
+        setQuizWrongAttempts(progressData?.quizWrongAttempts || {});
       })
       .catch(err => setError(err.message))
       .finally(() => setLoading(false));
   }, [id, user.id]);
 
+  // Whether the coin is earned is decided by the server; noScore can only withhold it.
   const handleCompleteProject = async (noScore = false) => {
     try {
-      const res = await authFetch(`/api/student/projects/${id}/complete`, {
+      const res = await enqueue(() => authFetch(`/api/student/projects/${id}/complete`, {
         method: 'POST',
         body: JSON.stringify({ userId: user.id, noScore })
-      });
+      }));
       const data = await res.json();
       if (data.success) {
         setCompleted(true);
@@ -146,12 +151,20 @@ export default function Classroom({ user }: { user: User }) {
   const handleCompleteProjectRef = useRef(handleCompleteProject);
   handleCompleteProjectRef.current = handleCompleteProject;
 
+  const reportInteractiveAnswer = (correct: boolean, question: string) => {
+    enqueue(() => authFetch(`/api/student/projects/${id}/quiz-answer`, {
+      method: 'POST',
+      body: JSON.stringify({ userId: user.id, correct, question })
+    })).catch(err => console.error('Failed to report quiz answer', err));
+  };
+  const reportInteractiveAnswerRef = useRef(reportInteractiveAnswer);
+  reportInteractiveAnswerRef.current = reportInteractiveAnswer;
+
   // Practice a finished lesson again. Completion and the coin are already
   // recorded server-side, so replaying never changes progress or rewards.
   const handleReplayInteractive = () => {
     setInteractiveQuizDone(false);
     setInteractiveAtEnd(null);
-    interactiveWrong.current = {};
     setReplayKey(k => k + 1);
   };
 
@@ -162,12 +175,12 @@ export default function Classroom({ user }: { user: User }) {
     setQuizWrongAttempts(prev => ({ ...prev, [segId]: {} }));
   };
 
-  const handleCompleteSegment = async (segmentId: number, noScore = false) => {
+  const handleCompleteSegment = async (segmentId: number) => {
     try {
-      const res = await authFetch(`/api/student/segments/${segmentId}/complete`, {
+      const res = await enqueue(() => authFetch(`/api/student/segments/${segmentId}/complete`, {
         method: 'POST',
-        body: JSON.stringify({ userId: user.id, noScore })
-      });
+        body: JSON.stringify({ userId: user.id })
+      }));
       const data = await res.json();
       if (data.success) {
         setSegmentProgress(prev => ({ ...prev, [segmentId]: 'completed' }));
@@ -227,16 +240,6 @@ export default function Classroom({ user }: { user: User }) {
     });
   };
 
-  const isQuizCorrect = (quiz: Quiz, ans: number | number[] | undefined) => {
-    if (ans === undefined) return false;
-    const correctIndices = quiz.correctOptionIndices || [quiz.correctOptionIndex ?? 0];
-    if (Array.isArray(ans)) {
-      if (ans.length !== correctIndices.length) return false;
-      return ans.every((idx: number) => correctIndices.includes(idx));
-    }
-    return correctIndices.length === 1 && correctIndices[0] === ans;
-  };
-
   const checkSegmentAllCorrect = (segment: any, activeQuizzes: Quiz[]) => {
     if (!activeQuizzes || activeQuizzes.length === 0) return true;
     const segAns = segmentAnswers[segment.id] || {};
@@ -255,6 +258,18 @@ export default function Classroom({ user }: { user: User }) {
       return { ...prev, [segId]: segAttempts };
     });
     setSegmentShowResults(prev => ({ ...prev, [segId]: true }));
+    // Practising a completed segment is not counted anywhere.
+    if (segmentProgress[segId] === 'completed') return;
+    // The server grades the same answers and keeps the count across reloads.
+    enqueue(() => authFetch(`/api/student/segments/${segId}/check`, {
+      method: 'POST',
+      body: JSON.stringify({ userId: user.id, answers: segAns })
+    }))
+      .then(res => (res.ok ? res.json() : null))
+      .then(data => {
+        if (data?.wrongAttempts) setQuizWrongAttempts(prev => ({ ...prev, [segId]: data.wrongAttempts }));
+      })
+      .catch(err => console.error('Failed to check answers', err));
   };
 
   const sanitize = (html: string) => {
@@ -724,13 +739,12 @@ export default function Classroom({ user }: { user: User }) {
                   <div className="mt-8 flex justify-end">
                     <button
                       onClick={async () => {
-                        const segAttempts = quizWrongAttempts[segId] || {};
-                        const segPenalty = (Object.values(segAttempts) as number[]).some(a => a >= 2);
+                        // The server applies the two-wrong-tries rule itself.
                         if (publishedSegments.length === 1) {
-                          await handleCompleteSegment(segId, segPenalty);
-                          await handleCompleteProject(segPenalty);
+                          await handleCompleteSegment(segId);
+                          await handleCompleteProject();
                         } else {
-                          handleCompleteSegment(segId, segPenalty);
+                          handleCompleteSegment(segId);
                         }
                       }}
                       disabled={lessonDone || !canComplete}
@@ -765,13 +779,7 @@ export default function Classroom({ user }: { user: User }) {
                   <CheckSquare className="text-orange-500" /> {t.overallProgress}
                 </h3>
                 <button
-                  onClick={() => {
-                    const projectPenalty = Object.keys(quizWrongAttempts).some(key => {
-                      const attempts = quizWrongAttempts[Number(key)];
-                      return (Object.values(attempts) as number[]).some(a => a >= 2);
-                    });
-                    handleCompleteProject(projectPenalty);
-                  }}
+                  onClick={() => handleCompleteProject()}
                   disabled={completed || !allSegmentsCompleted || publishedSegments.length === 0}
                   className={`flex items-center gap-4 px-10 py-5 rounded-3xl font-extrabold text-2xl transition-all shadow-xl ${completed
                       ? 'bg-green-500 text-white cursor-default'

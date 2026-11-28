@@ -18,6 +18,7 @@ import {
 } from './src/lib/homeworkTests.ts';
 import { normalizeChecks } from './src/lib/homeworkChecks.ts';
 import { buildLessonExport, hasActiveInteractiveVersion, safeFileName } from './src/lib/lessonExport.ts';
+import { MAX_SEGMENT_QUIZZES, cleanQuestionKey, gradeAnswers, hasPenalty } from './src/lib/quizScoring.ts';
 
 // JWT secret — required in all environments
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -383,6 +384,42 @@ function deleteHomeworkFilesFor(where: 'projectId' | 'userId', id: number | stri
 
 // The article of a homework project stays closed until the student has handed
 // in a file. Whether the tests passed only decides the extra BlockCoin.
+// ─── Quiz wrong tries ────────────────────────────────────────────────
+// A question that needed two wrong tries means no BlockCoin for the lesson.
+// The tries are counted here, not in the browser, so reloading the page or
+// leaving out the client's noScore flag cannot get around the rule.
+type QuizKind = 'segment' | 'interactive';
+
+function recordWrongAnswer(userId: number | string, kind: QuizKind, refId: number | string, question: string): void {
+  db.prepare(`
+    INSERT INTO quiz_wrong_answers (userId, kind, refId, question, wrong) VALUES (?, ?, ?, ?, 1)
+    ON CONFLICT (userId, kind, refId, question) DO UPDATE SET wrong = wrong + 1
+  `).run(userId, kind, refId, question);
+}
+
+function wrongCounts(userId: number | string, kind: QuizKind, refId: number | string): Record<string, number> {
+  const rows = db.prepare(
+    'SELECT question, wrong FROM quiz_wrong_answers WHERE userId = ? AND kind = ? AND refId = ?'
+  ).all(userId, kind, refId) as { question: string; wrong: number }[];
+  return Object.fromEntries(rows.map(r => [r.question, r.wrong]));
+}
+
+function segmentHasPenalty(userId: number | string, segmentId: number | string): boolean {
+  return hasPenalty(Object.values(wrongCounts(userId, 'segment', segmentId)));
+}
+
+// The whole lesson: its interactive quiz and every article segment quiz.
+function projectHasPenalty(userId: number | string, projectId: number | string): boolean {
+  const rows = db.prepare(`
+    SELECT q.wrong FROM quiz_wrong_answers q
+    WHERE q.userId = ? AND (
+      (q.kind = 'interactive' AND q.refId = ?)
+      OR (q.kind = 'segment' AND q.refId IN (SELECT id FROM project_segments WHERE projectId = ?))
+    )
+  `).all(userId, projectId, projectId) as { wrong: number }[];
+  return hasPenalty(rows.map(r => r.wrong));
+}
+
 function hasHandedInHomework(userId: number | string, projectId: number | string): boolean {
   const row = db.prepare(
     'SELECT id FROM homework_submissions WHERE userId = ? AND projectId = ? LIMIT 1'
@@ -1042,10 +1079,13 @@ async function startServer() {
     res.json({ success: true });
   });
 
-  // Complete a project (Student) — awards 1 BlockCoin (deduplicated, unless noScore)
+  // Complete a project (Student) — awards 1 BlockCoin (deduplicated). No coin if
+  // a quiz question of this lesson needed two wrong tries (counted server-side);
+  // the client's noScore can only withhold the coin, never grant it.
   app.post('/api/student/projects/:projectId/complete', authMiddleware, studentSelfOnly, (req: AuthRequest, res: Response) => {
     const { projectId } = req.params;
-    const { userId, noScore } = req.body;
+    const { userId } = req.body;
+    const noScore = !!req.body.noScore || projectHasPenalty(userId, projectId);
 
     // Homework lessons cannot be finished before the file was handed in — the
     // article was never open, so a completion here would be bogus.
@@ -1146,16 +1186,79 @@ async function startServer() {
       WHERE usp.userId = ? AND ps.projectId = ?
     `).all(userId, projectId) as any[];
     
+    // Wrong tries survive a reload, so revealed answers stay revealed.
+    const wrongRows = db.prepare(`
+      SELECT q.refId, q.question, q.wrong FROM quiz_wrong_answers q
+      JOIN project_segments ps ON q.kind = 'segment' AND q.refId = ps.id
+      WHERE q.userId = ? AND ps.projectId = ?
+    `).all(userId, projectId) as { refId: number; question: string; wrong: number }[];
+    const quizWrongAttempts: Record<number, Record<string, number>> = {};
+    wrongRows.forEach(r => { (quizWrongAttempts[r.refId] ||= {})[r.question] = r.wrong; });
+
     res.json({
       ...(prog || { state: 'locked' }),
-      segmentProgress: segmentProgress.reduce((acc: any, p: any) => { acc[p.segmentId] = p.state; return acc; }, {})
+      segmentProgress: segmentProgress.reduce((acc: any, p: any) => { acc[p.segmentId] = p.state; return acc; }, {}),
+      quizWrongAttempts,
     });
   });
 
-  // Complete a segment (Student) — awards 1 BlockCoin (unless noScore penalty)
+  // Check the answers of an article quiz (Student). Graded here against the
+  // stored quiz; every wrong answer counts as a try. Practising a completed
+  // segment again is not counted.
+  app.post('/api/student/segments/:segmentId/check', authMiddleware, studentSelfOnly, (req: AuthRequest, res: Response) => {
+    const { segmentId } = req.params;
+    const { userId, answers } = req.body;
+    const seg = db.prepare('SELECT id, projectId, quizzes FROM project_segments WHERE id = ? AND isPublished = 1').get(segmentId) as any;
+    if (!seg || !userId) {
+      res.status(404).json({ success: false, message: 'Segment not found' });
+      return;
+    }
+    if (isHomeworkProject(seg.projectId) && !hasHandedInHomework(userId, seg.projectId)) {
+      res.status(403).json({ success: false, message: 'Bitte zuerst die Hausaufgabe abgeben.' });
+      return;
+    }
+    let quizzes: any[] = [];
+    try { quizzes = JSON.parse(seg.quizzes); } catch { quizzes = []; }
+    quizzes = (Array.isArray(quizzes) ? quizzes : []).slice(0, MAX_SEGMENT_QUIZZES);
+    const results = gradeAnswers(quizzes, answers && typeof answers === 'object' ? answers : {});
+
+    const done = db.prepare(
+      "SELECT 1 FROM user_segment_progress WHERE userId = ? AND segmentId = ? AND state = 'completed'"
+    ).get(userId, segmentId);
+    if (!done) {
+      db.transaction(() => {
+        results.forEach((ok, i) => { if (ok === false) recordWrongAnswer(userId, 'segment', seg.id, String(i)); });
+      })();
+    }
+    res.json({ success: true, results, wrongAttempts: wrongCounts(userId, 'segment', seg.id) });
+  });
+
+  // One answer in the quiz of an interactive lesson (Student). The page grades
+  // itself (it runs sandboxed in the browser); we count the wrong tries.
+  // Replays of a completed lesson are not counted.
+  app.post('/api/student/projects/:projectId/quiz-answer', authMiddleware, studentSelfOnly, (req: AuthRequest, res: Response) => {
+    const { projectId } = req.params;
+    const { userId, correct } = req.body;
+    const project = db.prepare('SELECT id FROM projects WHERE id = ?').get(projectId) as any;
+    if (!project || !userId) {
+      res.status(404).json({ success: false, message: 'Project not found' });
+      return;
+    }
+    const done = db.prepare(
+      "SELECT 1 FROM user_progress WHERE userId = ? AND projectId = ? AND state = 'completed'"
+    ).get(userId, projectId);
+    if (!done && correct !== true) {
+      recordWrongAnswer(userId, 'interactive', project.id, cleanQuestionKey(req.body.question));
+    }
+    res.json({ success: true });
+  });
+
+  // Complete a segment (Student) — awards 1 BlockCoin, unless a quiz question
+  // of this segment needed two wrong tries (counted server-side).
   app.post('/api/student/segments/:segmentId/complete', authMiddleware, studentSelfOnly, (req: AuthRequest, res: Response) => {
     const { segmentId } = req.params;
-    const { userId, noScore } = req.body;
+    const { userId } = req.body;
+    const noScore = !!req.body.noScore || segmentHasPenalty(userId, segmentId);
 
     const owner = db.prepare('SELECT projectId FROM project_segments WHERE id = ?').get(segmentId) as any;
     if (owner && isHomeworkProject(owner.projectId) && !hasHandedInHomework(userId, owner.projectId)) {
