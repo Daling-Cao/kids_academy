@@ -99,7 +99,7 @@ Because the sandbox has no same-origin access, an interactive page must not rely
 
 ## 📦 Exporting lessons (Markdown + images)
 
-In the teacher tab *Projekte* every lesson has a download button, and every building header has *Alle Projekte herunterladen*. Both return a `.zip` in Obsidian format:
+In the teacher tab *Projekte* every lesson has a download button, every building header has *Alle Projekte herunterladen*, and *Nicht-interaktive herunterladen* exports every lesson that has no active interactive version yet (grouped by building — handy for turning them into interactive lessons). Lessons with an active interactive version carry a *🎮 Interaktiv* badge. All of them return a `.zip` in Obsidian format:
 
 ```
 01 Lesson title/
@@ -108,7 +108,7 @@ In the teacher tab *Projekte* every lesson has a download button, and every buil
   files/…             # linked uploads such as .sb3 files
 ```
 
-The note uses the format of the `interactive-lesson-creator` skill (bold numbered questions with `A.`–`D.` options and a foldable `> [!question]-` solutions callout), so an exported lesson can be turned into an interactive version directly. Pictures that could not be resolved are listed in `WARNUNGEN.txt`. Routes: `GET /api/projects/:id/export` and `GET /api/buildings/:id/export` (teacher only).
+The note uses the format of the `interactive-lesson-creator` skill (bold numbered questions with `A.`–`D.` options and a foldable `> [!question]-` solutions callout), so an exported lesson can be turned into an interactive version directly. Pictures that could not be resolved are listed in `WARNUNGEN.txt`. Routes: `GET /api/projects/:id/export`, `GET /api/buildings/:id/export` and `GET /api/export/non-interactive` (teacher only).
 
 ## 🚢 Deployment
 

@@ -192,6 +192,9 @@ export interface Project {
     // classroom opens it by default; the article stays one click away.
     interactiveWidgetId?: number | null;
     lessonDisplay?: LessonDisplay;
+    // Set by GET /api/projects: an existing 'lesson' widget is attached and the
+    // display mode is not article-only.
+    hasInteractiveVersion?: boolean;
     // Resolved by GET /api/projects/:id; null while the content is locked.
     interactiveWidget?: InteractiveWidget | null;
     // Only on the student's building listing, for the door badge.

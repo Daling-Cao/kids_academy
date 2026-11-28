@@ -156,6 +156,10 @@ const translations = {
     downloadProject: 'Als Markdown + Bilder herunterladen (Obsidian, .zip)',
     downloadBuilding: 'Alle Projekte herunterladen',
     downloadBuildingHint: 'Alle Projekte dieses Gebäudes als Markdown + Bilder herunterladen (Obsidian, .zip)',
+    downloadNonInteractive: (count: number) => `Nicht-interaktive herunterladen (${count})`,
+    downloadNonInteractiveHint: 'Alle Lektionen ohne interaktive Version als Markdown + Bilder herunterladen (Obsidian, .zip), nach Gebäude sortiert',
+    downloadNonInteractiveEmpty: 'Alle Lektionen haben schon eine interaktive Version.',
+    interactiveBadge: '🎮 Interaktiv',
     
     // Teacher - Students
     addStudent: 'Schüler registrieren',

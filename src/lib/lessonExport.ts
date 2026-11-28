@@ -87,6 +87,16 @@ const IMAGE_MIME_EXT: Record<string, string> = {
     'image/bmp': '.bmp',
 };
 
+// True when the classroom actually shows an interactive version: an existing
+// 'lesson' widget is attached and the display mode is not article-only.
+export function hasActiveInteractiveVersion(
+    project: { interactiveWidgetId?: number | null; lessonDisplay?: string | null },
+    lessonWidgetIds: ReadonlySet<number>,
+): boolean {
+    const id = Number(project.interactiveWidgetId);
+    return Number.isInteger(id) && id > 0 && lessonWidgetIds.has(id) && project.lessonDisplay !== 'article';
+}
+
 // Windows/macOS/Linux-safe file or folder name.
 export function safeFileName(name: string, fallback = 'Lektion'): string {
     const cleaned = (name || '')

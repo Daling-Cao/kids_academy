@@ -419,9 +419,34 @@ export default function ProjectsTab() {
     const groupedBuildingIds = new Set(buildings.map(b => b.id));
     const orphanProjects = projects.filter(p => !groupedBuildingIds.has(p.buildingId));
 
+    const nonInteractiveCount = projects.filter(p => !p.hasInteractiveVersion).length;
+
+    const interactiveBadge = (project: Project) => project.hasInteractiveVersion && (
+        <span className="rounded-full bg-teal-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-teal-700" title="Interaktive Version aktiv">
+            {t.interactiveBadge}
+        </span>
+    );
+
     return (
         <>
-            <div className="flex justify-end gap-3 mb-6">
+            <div className="flex flex-wrap justify-end gap-3 mb-6">
+                {nonInteractiveCount > 0 ? (
+                    <a
+                        href="/api/export/non-interactive"
+                        download
+                        className="flex items-center gap-2 bg-teal-600 text-white px-4 py-2 rounded-xl font-bold shadow-md hover:bg-teal-700 transition-colors"
+                        title={t.downloadNonInteractiveHint}
+                    >
+                        <Download size={20} /> {t.downloadNonInteractive(nonInteractiveCount)}
+                    </a>
+                ) : projects.length > 0 && (
+                    <span
+                        className="flex cursor-not-allowed items-center gap-2 bg-teal-600 text-white px-4 py-2 rounded-xl font-bold shadow-md opacity-45"
+                        title={t.downloadNonInteractiveEmpty}
+                    >
+                        <Download size={20} /> {t.downloadNonInteractive(0)}
+                    </span>
+                )}
                 <button
                     onClick={handleGenerateTestData}
                     className="flex items-center gap-2 bg-violet-500 text-white px-4 py-2 rounded-xl font-bold shadow-md hover:bg-violet-600 transition-colors"
@@ -531,8 +556,9 @@ export default function ProjectsTab() {
                                             <td className="p-4 text-stone-500 font-medium">{index + 1}</td>
                                             <td className="p-4 text-stone-600">{project.buildingName}</td>
                                             <td className="p-4 font-bold text-stone-800">
-                                                <span className="flex items-center gap-2">
+                                                <span className="flex flex-wrap items-center gap-2">
                                                     {project.title}
+                                                    {interactiveBadge(project)}
                                                     {project.projectType === 'homework' && (
                                                         <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-blue-700" title="Hausaufgabe mit automatischem Test">
                                                             📝 Hausaufgabe
@@ -662,8 +688,9 @@ export default function ProjectsTab() {
                                 <td className="p-4 text-stone-500 font-medium">{index + 1}</td>
                                 <td className="p-4 text-stone-600">{project.buildingName}</td>
                                 <td className="p-4 font-bold text-stone-800">
-                                    <span className="flex items-center gap-2">
+                                    <span className="flex flex-wrap items-center gap-2">
                                         {project.title}
+                                        {interactiveBadge(project)}
                                         {project.projectType === 'homework' && (
                                             <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-blue-700">
                                                 📝 Hausaufgabe

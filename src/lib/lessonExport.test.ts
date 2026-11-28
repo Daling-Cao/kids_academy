@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildLessonExport, safeFileName } from './lessonExport.ts';
+import { buildLessonExport, hasActiveInteractiveVersion, safeFileName } from './lessonExport.ts';
 
 const PNG_1PX = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
 
@@ -105,4 +105,13 @@ test('Chinese lessons get Chinese labels', () => {
 test('safeFileName strips characters that are invalid on Windows', () => {
     assert.equal(safeFileName('a/b\\c:d*e?"f"<g>|h. '), 'a b c d e f g h');
     assert.equal(safeFileName('   '), 'Lektion');
+});
+
+test('hasActiveInteractiveVersion: existing lesson widget and not article-only', () => {
+    const ids = new Set([3]);
+    assert.equal(hasActiveInteractiveVersion({ interactiveWidgetId: 3, lessonDisplay: 'both' }, ids), true);
+    assert.equal(hasActiveInteractiveVersion({ interactiveWidgetId: 3, lessonDisplay: 'interactive' }, ids), true);
+    assert.equal(hasActiveInteractiveVersion({ interactiveWidgetId: 3, lessonDisplay: 'article' }, ids), false);
+    assert.equal(hasActiveInteractiveVersion({ interactiveWidgetId: 9, lessonDisplay: 'both' }, ids), false, 'deleted / tool widget');
+    assert.equal(hasActiveInteractiveVersion({ interactiveWidgetId: null }, ids), false);
 });

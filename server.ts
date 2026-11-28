@@ -17,7 +17,7 @@ import {
   runHomeworkTests,
 } from './src/lib/homeworkTests.ts';
 import { normalizeChecks } from './src/lib/homeworkChecks.ts';
-import { buildLessonExport, safeFileName } from './src/lib/lessonExport.ts';
+import { buildLessonExport, hasActiveInteractiveVersion, safeFileName } from './src/lib/lessonExport.ts';
 
 // JWT secret — required in all environments
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -268,7 +268,9 @@ function authMiddleware(req: AuthRequest, res: Response, next: NextFunction): vo
 }
 
 function teacherOnly(req: AuthRequest, res: Response, next: NextFunction): void {
-  if (req.user?.role !== 'teacher') {
+  // A "test as student" session is never a teacher session, even if a
+  // future change gave it the teacher role.
+  if (req.user?.role !== 'teacher' || req.user?.previewBy) {
     res.status(403).json({ success: false, message: 'Teacher access only' });
     return;
   }
@@ -468,6 +470,11 @@ function cleanInteractiveWidgetId(value: unknown): number | null {
   const id = Number(value);
   if (!Number.isInteger(id) || id <= 0) return null;
   return db.prepare('SELECT id FROM widgets WHERE id = ?').get(id) ? id : null;
+}
+
+function getLessonWidgetIds(): Set<number> {
+  const rows = db.prepare("SELECT id FROM widgets WHERE kind = 'lesson'").all() as { id: number }[];
+  return new Set(rows.map(r => Number(r.id)));
 }
 
 // Signs a session for `user` and sets it as the auth cookie; returns expiresAt.
@@ -1860,11 +1867,32 @@ async function startServer() {
     }
     const zip = new AdmZip();
     for (const file of lesson.files) zip.addFile(`${lesson.folderName}/${file.path}`, file.data);
-    if (lesson.warnings.length) {
-      zip.addFile(`${lesson.folderName}/WARNUNGEN.txt`, Buffer.from(lesson.warnings.join('\n') + '\n', 'utf8'));
-    }
+    addWarnings(zip, lesson.warnings);
     sendZip(res, zip, lesson.folderName);
   });
+
+  // Adds one numbered folder per lesson ("01 Title/…") under `prefix`; returns
+  // the warnings, each labelled with its folder.
+  const addLessonsToZip = (zip: AdmZip, projectIds: number[], prefix = ''): string[] => {
+    const used = new Set<string>();
+    const warnings: string[] = [];
+    projectIds.forEach((pid, index) => {
+      const lesson = exportProjectRow(pid);
+      if (!lesson) return;
+      // Number the folders so they sort in course order.
+      const base = `${String(index + 1).padStart(2, '0')} ${lesson.folderName}`;
+      let folder = base;
+      for (let i = 2; used.has(folder.toLowerCase()); i++) folder = `${base} (${i})`;
+      used.add(folder.toLowerCase());
+      for (const file of lesson.files) zip.addFile(`${prefix}${folder}/${file.path}`, file.data);
+      warnings.push(...lesson.warnings.map(w => `${prefix}${folder}: ${w}`));
+    });
+    return warnings;
+  };
+
+  const addWarnings = (zip: AdmZip, warnings: string[]) => {
+    if (warnings.length) zip.addFile('WARNUNGEN.txt', Buffer.from(warnings.join('\n') + '\n', 'utf8'));
+  };
 
   app.get('/api/buildings/:id/export', authMiddleware, teacherOnly, (req: AuthRequest, res: Response) => {
     const building = db.prepare('SELECT * FROM buildings WHERE id = ?').get(req.params.id) as any;
@@ -1874,20 +1902,44 @@ async function startServer() {
     }
     const projectIds = (db.prepare('SELECT id FROM projects WHERE buildingId = ? ORDER BY orderIndex ASC, id ASC').all(building.id) as any[]).map(r => r.id);
     const zip = new AdmZip();
-    const used = new Set<string>();
-    const warnings: string[] = [];
-    projectIds.forEach((pid, index) => {
-      const lesson = exportProjectRow(pid);
-      if (!lesson) return;
-      // Number the folders so they sort in course order.
-      let folder = `${String(index + 1).padStart(2, '0')} ${lesson.folderName}`;
-      for (let i = 2; used.has(folder.toLowerCase()); i++) folder = `${String(index + 1).padStart(2, '0')} ${lesson.folderName} (${i})`;
-      used.add(folder.toLowerCase());
-      for (const file of lesson.files) zip.addFile(`${folder}/${file.path}`, file.data);
-      warnings.push(...lesson.warnings.map(w => `${folder}: ${w}`));
-    });
-    if (warnings.length) zip.addFile('WARNUNGEN.txt', Buffer.from(warnings.join('\n') + '\n', 'utf8'));
+    addWarnings(zip, addLessonsToZip(zip, projectIds));
     sendZip(res, zip, safeFileName(building.name, `Gebaeude-${building.id}`));
+  });
+
+  // Every lesson without an active interactive version, from all buildings:
+  // <Building>/<NN Title>/<Title>.md + images/.
+  app.get('/api/export/non-interactive', authMiddleware, teacherOnly, (_req: AuthRequest, res: Response) => {
+    const lessonWidgetIds = getLessonWidgetIds();
+    const rows = db.prepare(`
+      SELECT p.id, p.buildingId, p.interactiveWidgetId, p.lessonDisplay, b.name AS buildingName
+      FROM projects p LEFT JOIN buildings b ON p.buildingId = b.id
+      ORDER BY COALESCE(b.orderIndex, 999999) ASC, p.buildingId ASC, p.orderIndex ASC, p.id ASC
+    `).all() as any[];
+    const targets = rows.filter(r => !hasActiveInteractiveVersion(r, lessonWidgetIds));
+    if (!targets.length) {
+      res.status(404).json({ success: false, message: 'Keine nicht-interaktiven Lektionen gefunden.' });
+      return;
+    }
+
+    const byBuilding = new Map<number, { name: string; ids: number[] }>();
+    for (const r of targets) {
+      const group = byBuilding.get(r.buildingId) || { name: r.buildingName || `Gebaeude-${r.buildingId}`, ids: [] };
+      group.ids.push(r.id);
+      byBuilding.set(r.buildingId, group);
+    }
+
+    const zip = new AdmZip();
+    const usedBuildings = new Set<string>();
+    const warnings: string[] = [];
+    for (const [buildingId, group] of byBuilding) {
+      const base = safeFileName(group.name, `Gebaeude-${buildingId}`);
+      let folder = base;
+      for (let i = 2; usedBuildings.has(folder.toLowerCase()); i++) folder = `${base} (${i})`;
+      usedBuildings.add(folder.toLowerCase());
+      warnings.push(...addLessonsToZip(zip, group.ids, `${folder}/`));
+    }
+    addWarnings(zip, warnings);
+    sendZip(res, zip, 'Nicht-interaktive Lektionen');
   });
 
   // ─── Projects CRUD (Teacher) ─────────────────────────────────────
@@ -1895,7 +1947,8 @@ async function startServer() {
   // Get all projects
   app.get('/api/projects', authMiddleware, (req: AuthRequest, res: Response) => {
     const projects = db.prepare('SELECT p.*, b.name as buildingName FROM projects p LEFT JOIN buildings b ON p.buildingId = b.id ORDER BY p.buildingId ASC, p.orderIndex ASC').all() as any[];
-    
+    const lessonWidgetIds = getLessonWidgetIds();
+
     const segments = db.prepare('SELECT * FROM project_segments ORDER BY projectId, orderIndex ASC').all() as any[];
     const segmentsByProject = segments.reduce((acc: any, seg: any) => {
       if (!acc[seg.projectId]) acc[seg.projectId] = [];
@@ -1912,6 +1965,7 @@ async function startServer() {
       try { p.tags = JSON.parse(p.tags); } catch { p.tags = []; }
       try { p.homeworkChecks = JSON.parse(p.homeworkChecks); } catch { p.homeworkChecks = []; }
       p.projectType = p.projectType || 'lesson';
+      p.hasInteractiveVersion = hasActiveInteractiveVersion(p, lessonWidgetIds);
       p.segments = segmentsByProject[p.id] || [];
 
       // This list is primarily the teacher's project table, but any logged-in
@@ -2358,9 +2412,15 @@ async function startServer() {
   }
 
   // Global Error Handler
-  app.use((err: Error, req: Request, res: Response, next: NextFunction) => {
+  // Unexpected errors go to the log only (their text can reveal paths and SQL);
+  // upload-limit errors ("File too large") are meant for the user.
+  app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
     console.error('Unhandled Server Error:', err);
-    res.status(500).json({ success: false, message: 'Internal Server Error', error: err.message });
+    if (err instanceof multer.MulterError) {
+      res.status(400).json({ success: false, message: err.message, error: err.message });
+      return;
+    }
+    res.status(500).json({ success: false, message: 'Internal Server Error' });
   });
 
   app.listen(PORT, '0.0.0.0', () => {
