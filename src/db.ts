@@ -131,6 +131,19 @@ db.exec(`
     FOREIGN KEY (userId) REFERENCES users(id) ON DELETE CASCADE
   );
 
+  -- Where a learner is inside an interactive lesson page (chapter, unlocked
+  -- chapters …), saved by the page via KidsAcademy.saveState so it can continue
+  -- after leaving. Opaque JSON written by the sandboxed page, size-limited.
+  CREATE TABLE IF NOT EXISTS interactive_lesson_state (
+    userId INTEGER NOT NULL,
+    projectId INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    updatedAt TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (userId, projectId),
+    FOREIGN KEY (userId) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (projectId) REFERENCES projects(id) ON DELETE CASCADE
+  );
+
   CREATE TABLE IF NOT EXISTS coin_transactions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     userId INTEGER NOT NULL,

@@ -68,6 +68,52 @@ export default function Classroom({ user }: { user: User }) {
     setPracticeSegs({});
   }, [id]);
 
+  // Where the learner is inside the interactive page (KidsAcademy.saveState /
+  // loadState). The sandboxed page has no storage, so we keep it on the server.
+  const lessonStateRef = useRef<{ loaded: boolean; state: string | null; waiting: boolean }>({ loaded: false, state: null, waiting: false });
+  const pendingLessonState = useRef<string | null | undefined>(undefined);
+  const lessonStateTimer = useRef<number | null>(null);
+  const replyLessonState = () => {
+    interactiveFrame.current?.contentWindow?.postMessage({ source: 'kidsacademy-host', type: 'lessonState', state: lessonStateRef.current.state }, '*');
+  };
+  const flushLessonStateRef = useRef<(keepalive?: boolean) => void>(() => undefined);
+
+  useEffect(() => {
+    lessonStateRef.current = { loaded: false, state: null, waiting: false };
+    pendingLessonState.current = undefined;
+    let alive = true;
+    authFetch(`/api/student/projects/${id}/lesson-state/${user.id}`)
+      .then(res => (res.ok ? res.json() : { state: null }))
+      .catch(() => ({ state: null }))
+      .then((d: any) => {
+        if (!alive) return;
+        const cur = lessonStateRef.current;
+        cur.loaded = true;
+        // A save that arrived while loading is newer than the stored one.
+        if (pendingLessonState.current === undefined) cur.state = typeof d?.state === 'string' ? d.state : null;
+        if (cur.waiting) { cur.waiting = false; replyLessonState(); }
+      });
+    const flush = (keepalive = false) => {
+      if (lessonStateTimer.current) { clearTimeout(lessonStateTimer.current); lessonStateTimer.current = null; }
+      const state = pendingLessonState.current;
+      if (state === undefined) return;
+      pendingLessonState.current = undefined;
+      authFetch(`/api/student/projects/${id}/lesson-state`, {
+        method: 'PUT',
+        keepalive,
+        body: JSON.stringify({ userId: user.id, state }),
+      }).catch(err => console.error('Failed to save lesson state', err));
+    };
+    flushLessonStateRef.current = flush;
+    const onHide = () => flush(true);
+    window.addEventListener('pagehide', onHide);
+    return () => {
+      alive = false;
+      window.removeEventListener('pagehide', onHide);
+      flush(true);
+    };
+  }, [id, user.id]);
+
   // The interactive page is sandboxed and can only talk to us via postMessage.
   useEffect(() => {
     const onMessage = (e: MessageEvent) => {
@@ -76,6 +122,18 @@ export default function Classroom({ user }: { user: User }) {
       if (e.origin !== 'null' || !m || m.source !== 'kidsacademy') return;
       if (m.type === 'ask') {
         setAskText(String(m.text || '').slice(0, 600));
+      } else if (m.type === 'saveState') {
+        // Only the lesson page itself, not a widget opened over it.
+        if (e.source !== interactiveFrame.current?.contentWindow) return;
+        if (typeof m.state !== 'string' || m.state.length > 20000) return;
+        lessonStateRef.current.state = m.state;
+        pendingLessonState.current = m.state;
+        if (lessonStateTimer.current) clearTimeout(lessonStateTimer.current);
+        lessonStateTimer.current = window.setTimeout(() => flushLessonStateRef.current(), 800);
+      } else if (m.type === 'loadState') {
+        if (e.source !== interactiveFrame.current?.contentWindow) return;
+        if (lessonStateRef.current.loaded) replyLessonState();
+        else lessonStateRef.current.waiting = true;
       } else if (m.type === 'progress') {
         setInteractiveAtEnd(!!m.atEnd);
       } else if (m.type === 'hasQuiz') {
@@ -165,6 +223,10 @@ export default function Classroom({ user }: { user: User }) {
   const handleReplayInteractive = () => {
     setInteractiveQuizDone(false);
     setInteractiveAtEnd(null);
+    // Replaying starts at the beginning, so forget the saved position.
+    lessonStateRef.current.state = null;
+    pendingLessonState.current = null;
+    flushLessonStateRef.current();
     setReplayKey(k => k + 1);
   };
 

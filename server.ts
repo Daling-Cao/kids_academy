@@ -125,8 +125,10 @@ function installWidgetFiles(tmpPath: string, originalName: string, folder: strin
 const LESSON_BRIDGE = `<script>(function(){
 if(window.KidsAcademy)return;
 function send(m){m.source='kidsacademy';try{window.top.postMessage(m,'*');}catch(e){}}
-var cbs=[];
-window.addEventListener('message',function(e){var m=e.data;if(e.source!==window.parent||!m||m.source!=='kidsacademy-host'||m.type!=='state')return;window.KidsAcademy.completed=!!m.completed;cbs.forEach(function(f){try{f(!!m.completed);}catch(x){}});});
+var cbs=[],loadCbs=[];
+window.addEventListener('message',function(e){var m=e.data;if(e.source!==window.parent||!m||m.source!=='kidsacademy-host')return;
+if(m.type==='lessonState'){var o=null;try{o=m.state?JSON.parse(m.state):null;}catch(x){o=null;}var l=loadCbs;loadCbs=[];l.forEach(function(f){try{f(o);}catch(x){}});return;}
+if(m.type!=='state')return;window.KidsAcademy.completed=!!m.completed;cbs.forEach(function(f){try{f(!!m.completed);}catch(x){}});});
 window.KidsAcademy={
   // Declare that the page has a quiz, so finishing it can be rewarded.
   hasQuiz:function(){send({type:'hasQuiz'});},
@@ -139,6 +141,10 @@ window.KidsAcademy={
   // Called with true once the learner has completed this lesson (also after a reload), so the page can unlock its navigation.
   onCompleted:function(fn){cbs.push(fn);if(window.KidsAcademy.completed)fn(true);},
   completed:false,
+  // Remember where the learner is (any JSON-able object), per student and lesson.
+  saveState:function(o){var t;try{t=JSON.stringify(o);}catch(x){return;}if(t&&t.length<=20000)send({type:'saveState',state:t});},
+  // Get the remembered object back: fn(obj) or fn(null). Called once.
+  loadState:function(fn){loadCbs.push(fn);send({type:'loadState'});},
   ask:function(text){send({type:'ask',text:String(text||'').slice(0,600)});}
 };
 var btn=null,timer=null;
@@ -1250,6 +1256,43 @@ async function startServer() {
     if (!done && correct !== true) {
       recordWrongAnswer(userId, 'interactive', project.id, cleanQuestionKey(req.body.question));
     }
+    res.json({ success: true });
+  });
+
+  // Reading position inside an interactive lesson page (see LESSON_BRIDGE
+  // saveState/loadState). The page is sandboxed and has no storage of its own.
+  const MAX_LESSON_STATE = 20000;
+  app.get('/api/student/projects/:projectId/lesson-state/:userId', authMiddleware, studentSelfOnly, (req: AuthRequest, res: Response) => {
+    const { projectId, userId } = req.params;
+    const row = db.prepare('SELECT state FROM interactive_lesson_state WHERE userId = ? AND projectId = ?').get(userId, projectId) as any;
+    res.json({ state: row ? row.state : null });
+  });
+
+  app.put('/api/student/projects/:projectId/lesson-state', authMiddleware, studentSelfOnly, (req: AuthRequest, res: Response) => {
+    const { projectId } = req.params;
+    const { userId, state } = req.body;
+    const project = db.prepare('SELECT id FROM projects WHERE id = ?').get(projectId) as any;
+    if (!project || !userId) {
+      res.status(404).json({ success: false, message: 'Project not found' });
+      return;
+    }
+    if (state === null) {
+      db.prepare('DELETE FROM interactive_lesson_state WHERE userId = ? AND projectId = ?').run(userId, project.id);
+      res.json({ success: true });
+      return;
+    }
+    if (typeof state !== 'string' || state.length > MAX_LESSON_STATE) {
+      res.status(400).json({ success: false, message: 'Invalid state' });
+      return;
+    }
+    try { JSON.parse(state); } catch {
+      res.status(400).json({ success: false, message: 'Invalid state' });
+      return;
+    }
+    db.prepare(`
+      INSERT INTO interactive_lesson_state (userId, projectId, state, updatedAt) VALUES (?, ?, ?, datetime('now'))
+      ON CONFLICT(userId, projectId) DO UPDATE SET state = excluded.state, updatedAt = excluded.updatedAt
+    `).run(userId, project.id, state);
     res.json({ success: true });
   });
 
