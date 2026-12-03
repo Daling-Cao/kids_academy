@@ -29,6 +29,7 @@ import {
   withoutAnswer,
   wrongPicks,
 } from './src/lib/quizScoring.ts';
+import { createLoginLimiter } from './src/lib/loginLimiter.ts';
 
 // JWT secret — required in all environments
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -275,13 +276,41 @@ function authMiddleware(req: AuthRequest, res: Response, next: NextFunction): vo
     return;
   }
 
-  try {
-    const decoded = jwt.verify(token, JWT_SECRET) as { id: number; username: string; role: string; exp?: number; previewBy?: number };
-    req.user = decoded;
-    next();
-  } catch {
+  const session = readSession(token);
+  if (!session) {
     res.status(401).json({ success: false, message: 'Invalid token' });
+    return;
   }
+  req.user = session;
+  next();
+}
+
+// A signed session that still belongs to an existing account in its current
+// state: deleted accounts, and sessions issued before a password or account
+// change (tokenVersion), are refused. The role is always taken from the
+// database, so a changed role applies at once.
+function readSession(token: string | undefined): AuthRequest['user'] | null {
+  if (!token) return null;
+  let decoded: { id: number; username: string; role: string; exp?: number; previewBy?: number; tv?: number };
+  try {
+    decoded = jwt.verify(token, JWT_SECRET!) as typeof decoded;
+  } catch {
+    return null;
+  }
+  const row = db.prepare('SELECT role, tokenVersion FROM users WHERE id = ?').get(decoded.id) as { role: string; tokenVersion: number } | undefined;
+  if (!row || row.tokenVersion !== (decoded.tv ?? 0)) return null;
+  if (decoded.previewBy) {
+    // A preview session lives only as long as the teacher who started it.
+    const teacher = db.prepare("SELECT 1 FROM users WHERE id = ? AND role = 'teacher'").get(decoded.previewBy);
+    if (!teacher) return null;
+  }
+  return { id: decoded.id, username: decoded.username, role: row.role, exp: decoded.exp, previewBy: decoded.previewBy };
+}
+
+// Cheap check used before reading a large request body.
+function isTeacherSession(req: Request): boolean {
+  const user = readSession(getCookie(req, AUTH_COOKIE_NAME));
+  return !!user && user.role === 'teacher' && !user.previewBy;
 }
 
 function teacherOnly(req: AuthRequest, res: Response, next: NextFunction): void {
@@ -294,14 +323,17 @@ function teacherOnly(req: AuthRequest, res: Response, next: NextFunction): void 
   next();
 }
 function studentSelfOnly(req: AuthRequest, res: Response, next: NextFunction): void {
-  const targetUserId = req.params.userId || req.body.userId;
-  if (!targetUserId) {
-    next();
-    return;
-  }
-  if (req.user?.role !== 'teacher' && String(req.user?.id) !== String(targetUserId)) {
-    res.status(403).json({ success: false, message: 'Forbidden: You can only access your own data' });
-    return;
+  const targetUserId = req.params.userId ?? req.body?.userId;
+  const isTeacher = req.user?.role === 'teacher' && !req.user?.previewBy;
+  if (!isTeacher) {
+    const given = targetUserId !== undefined && targetUserId !== null && targetUserId !== '';
+    if (given && String(req.user?.id) !== String(targetUserId)) {
+      res.status(403).json({ success: false, message: 'Forbidden: You can only access your own data' });
+      return;
+    }
+    // A student always acts as themselves: the handlers read body.userId, so
+    // it is set from the session, never left to what the request says.
+    if (req.body && typeof req.body === 'object') req.body.userId = req.user!.id;
   }
   next();
 }
@@ -530,9 +562,17 @@ function getLessonWidgetIds(): Set<number> {
   return new Set(rows.map(r => Number(r.id)));
 }
 
+const loginLimiter = createLoginLimiter();
+
+// Ends every session of a user that was issued before now (see tokenVersion).
+function revokeSessions(userId: number | string): void {
+  db.prepare('UPDATE users SET tokenVersion = tokenVersion + 1 WHERE id = ?').run(userId);
+}
+
 // Signs a session for `user` and sets it as the auth cookie; returns expiresAt.
 function issueSession(res: Response, user: { id: number; username: string; role: string }, previewBy?: number): number {
-  const claims: Record<string, unknown> = { id: user.id, username: user.username, role: user.role };
+  const row = db.prepare('SELECT tokenVersion FROM users WHERE id = ?').get(user.id) as { tokenVersion: number } | undefined;
+  const claims: Record<string, unknown> = { id: user.id, username: user.username, role: user.role, tv: row?.tokenVersion ?? 0 };
   if (previewBy) claims.previewBy = previewBy;
   const token = jwt.sign(claims, JWT_SECRET!, { expiresIn: SESSION_DURATION_SECONDS });
   res.cookie(AUTH_COOKIE_NAME, token, SESSION_COOKIE_OPTIONS);
@@ -653,8 +693,21 @@ async function startServer() {
   const app = express();
   const PORT = parseInt(process.env.PORT || '3000', 10);
 
-  app.use(express.json({ limit: '50mb' }));
-  app.use(express.urlencoded({ limit: '50mb', extended: true }));
+  // Behind nginx (see DEPLOY.md) the client address arrives in
+  // X-Forwarded-For; trust it only from a proxy on this machine.
+  app.set('trust proxy', 'loopback');
+
+  // Request bodies: small by default. Only a teacher saving a project or the
+  // settings may send large JSON (lesson HTML with pasted images), and only
+  // with a valid teacher session — checked before the body is read.
+  const smallJson = express.json({ limit: '1mb' });
+  const largeJson = express.json({ limit: '50mb' });
+  const LARGE_JSON_PATHS = /^\/api\/(projects(\/\d+)?|settings)$/;
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const large = (req.method === 'POST' || req.method === 'PUT') && LARGE_JSON_PATHS.test(req.path) && isTeacherSession(req);
+    (large ? largeJson : smallJson)(req, res, next);
+  });
+  app.use(express.urlencoded({ limit: '1mb', extended: true }));
 
   // Never let legacy widget paths fall through to the public upload tree or
   // the SPA fallback. Existing files are migrated out at startup above.
@@ -714,23 +767,26 @@ async function startServer() {
       return;
     }
 
-    const user = db.prepare('SELECT id, username, password, role, name, avatar, coins FROM users WHERE username = ?').get(username) as any;
-
-    if (!user || !bcrypt.compareSync(password, user.password)) {
-      res.status(401).json({ success: false, message: 'Invalid credentials' });
+    const ip = req.ip || 'unknown';
+    const retryAfter = loginLimiter.blockedFor(ip, username);
+    if (retryAfter > 0) {
+      res.setHeader('Retry-After', String(retryAfter));
+      res.status(429).json({ success: false, message: 'Zu viele Versuche. Bitte warte ein paar Minuten.' });
       return;
     }
 
+    const user = db.prepare('SELECT id, username, password, role, name, avatar, coins FROM users WHERE username = ?').get(username) as any;
+
+    if (!user || !bcrypt.compareSync(password, user.password)) {
+      loginLimiter.fail(ip, username);
+      res.status(401).json({ success: false, message: 'Invalid credentials' });
+      return;
+    }
+    loginLimiter.succeed(username);
+
     db.prepare("UPDATE users SET lastLoginAt = datetime('now') WHERE id = ?").run(user.id);
 
-    const token = jwt.sign(
-      { id: user.id, username: user.username, role: user.role },
-      JWT_SECRET,
-      { expiresIn: SESSION_DURATION_SECONDS }
-    );
-
-    const expiresAt = Date.now() + SESSION_DURATION_SECONDS * 1000;
-    res.cookie(AUTH_COOKIE_NAME, token, SESSION_COOKIE_OPTIONS);
+    const expiresAt = issueSession(res, user);
     // Older deployments exposed unsandboxed widgets below /uploads/widgets
     // with a 30-day immutable cache. Clear that legacy cache whenever a user
     // establishes a new session so cached active content cannot survive the
@@ -884,7 +940,11 @@ async function startServer() {
     try {
       const hashedPassword = bcrypt.hashSync(newPassword, 10);
       db.prepare('UPDATE users SET password = ? WHERE id = ?').run(hashedPassword, userId);
-      res.json({ success: true });
+      // Log out every other device; this browser gets a fresh session.
+      revokeSessions(userId);
+      const me = db.prepare('SELECT id, username, role FROM users WHERE id = ?').get(userId) as any;
+      const expiresAt = issueSession(res, me, req.user?.previewBy);
+      res.json({ success: true, expiresAt });
     } catch (error: any) {
       res.status(400).json({ success: false, message: error.message });
     }
@@ -1916,11 +1976,12 @@ async function startServer() {
     try {
       if (username && password) {
         const hashedPassword = bcrypt.hashSync(password, 10);
-        db.prepare('UPDATE users SET username = ?, password = ? WHERE id = ? AND role = ?')
+        db.prepare('UPDATE users SET username = ?, password = ?, tokenVersion = tokenVersion + 1 WHERE id = ? AND role = ?')
           .run(username, hashedPassword, id, 'student');
       } else if (password) {
+        // A new password set by the teacher logs the student out everywhere.
         const hashedPassword = bcrypt.hashSync(password, 10);
-        db.prepare('UPDATE users SET password = ? WHERE id = ? AND role = ?')
+        db.prepare('UPDATE users SET password = ?, tokenVersion = tokenVersion + 1 WHERE id = ? AND role = ?')
           .run(hashedPassword, id, 'student');
       } else if (username) {
         db.prepare('UPDATE users SET username = ? WHERE id = ? AND role = ?')
@@ -2719,6 +2780,16 @@ async function startServer() {
     console.error('Unhandled Server Error:', err);
     if (err instanceof multer.MulterError) {
       res.status(400).json({ success: false, message: err.message, error: err.message });
+      return;
+    }
+    // Body parser refusals (too large, broken JSON) are the client's fault.
+    const type = (err as any).type;
+    if (type === 'entity.too.large') {
+      res.status(413).json({ success: false, message: 'Anfrage zu groß.' });
+      return;
+    }
+    if (type === 'entity.parse.failed') {
+      res.status(400).json({ success: false, message: 'Ungültige Anfrage.' });
       return;
     }
     res.status(500).json({ success: false, message: 'Internal Server Error' });

@@ -293,6 +293,12 @@ if (!hasLastLoginAt) {
   `);
 }
 
+// Migrate users table: tokenVersion. Every session carries the version it was
+// issued with; raising it (password or account change) ends all older sessions.
+if (!tableInfo.some(col => col.name === 'tokenVersion')) {
+  db.exec('ALTER TABLE users ADD COLUMN tokenVersion INTEGER NOT NULL DEFAULT 0;');
+}
+
 // Migrate projects table: add tags and multi-lang columns
 const projectsInfo = db.pragma('table_info(projects)') as any[];
 if (projectsInfo.length > 0) {
