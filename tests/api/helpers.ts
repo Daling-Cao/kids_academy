@@ -72,7 +72,10 @@ export async function startTestServer(): Promise<TestServer> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ka-api-'));
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
-  const child: ChildProcess = spawn(process.execPath, ['--import', 'tsx', path.join(repoRoot, 'server.ts')], {
+  // The server runs in the temporary directory, where a bare "tsx" would not
+  // resolve; pass the loader by its full URL.
+  const tsxLoader = import.meta.resolve('tsx');
+  const child: ChildProcess = spawn(process.execPath, ['--import', tsxLoader, path.join(repoRoot, 'server.ts')], {
     cwd: dir,
     env: { ...process.env, PORT: String(port), JWT_SECRET: TEST_JWT_SECRET, NODE_ENV: 'production', ADMIN_PASSWORD: 'admin-test-pw' },
     stdio: ['ignore', 'pipe', 'pipe'],
