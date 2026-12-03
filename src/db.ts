@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import bcrypt from 'bcryptjs';
 import path from 'path';
+import { addMissingColumns, runMigrations } from './lib/migrations.ts';
 
 const dbPath = path.resolve(process.cwd(), 'database.sqlite');
 const db = new Database(dbPath);
@@ -256,138 +257,57 @@ db.exec(`
   );
 `);
 
-// Migrate existing databases: Add name and avatar columns if they don't exist
-const tableInfo = db.pragma('table_info(users)') as any[];
-const hasNameColumn = tableInfo.some(col => col.name === 'name');
-if (!hasNameColumn) {
-  db.exec('ALTER TABLE users ADD COLUMN name TEXT;');
-}
-const hasAvatarColumn = tableInfo.some(col => col.name === 'avatar');
-if (!hasAvatarColumn) {
-  db.exec('ALTER TABLE users ADD COLUMN avatar TEXT;');
-}
+// ─── Schema changes for existing databases (see src/lib/migrations.ts) ───
 
-// Migrate messages table: add reply columns if they don't exist
-const messagesInfo = db.pragma('table_info(messages)') as any[];
-if (messagesInfo.length > 0) {
-  const hasReplyColumn = messagesInfo.some(col => col.name === 'reply');
-  if (!hasReplyColumn) {
-    db.exec('ALTER TABLE messages ADD COLUMN reply TEXT;');
-    db.exec('ALTER TABLE messages ADD COLUMN repliedAt TEXT;');
-  }
-}
-
-// Migrate users table: add coins column if it doesn't exist
-const hasCoinsColumn = tableInfo.some(col => col.name === 'coins');
-if (!hasCoinsColumn) {
-  db.exec('ALTER TABLE users ADD COLUMN coins INTEGER NOT NULL DEFAULT 0;');
-}
-
-// Migrate users table: add last-login / last-page tracking columns
-const hasLastLoginAt = tableInfo.some(col => col.name === 'lastLoginAt');
-if (!hasLastLoginAt) {
-  db.exec(`
-    ALTER TABLE users ADD COLUMN lastLoginAt TEXT;
-    ALTER TABLE users ADD COLUMN lastPagePath TEXT;
-    ALTER TABLE users ADD COLUMN lastPageAt TEXT;
-  `);
-}
-
-// Migrate users table: tokenVersion. Every session carries the version it was
-// issued with; raising it (password or account change) ends all older sessions.
-if (!tableInfo.some(col => col.name === 'tokenVersion')) {
-  db.exec('ALTER TABLE users ADD COLUMN tokenVersion INTEGER NOT NULL DEFAULT 0;');
-}
-
-// Migrate projects table: add tags and multi-lang columns
-const projectsInfo = db.pragma('table_info(projects)') as any[];
-if (projectsInfo.length > 0) {
-  const hasTagsColumn = projectsInfo.some(col => col.name === 'tags');
-  if (!hasTagsColumn) {
-    db.exec(`
-      ALTER TABLE projects ADD COLUMN tags TEXT DEFAULT '[]';
-    `);
-  }
-
-  const hasTitleZh = projectsInfo.some(col => col.name === 'titleZh');
-  if (!hasTitleZh) {
-    db.exec(`
-      ALTER TABLE projects ADD COLUMN titleZh TEXT;
-      ALTER TABLE projects ADD COLUMN titleDe TEXT;
-      ALTER TABLE projects ADD COLUMN descriptionZh TEXT;
-      ALTER TABLE projects ADD COLUMN descriptionDe TEXT;
-    `);
-  }
-
+// Columns added to a table after it was first created. Append new ones here.
+addMissingColumns(db, [
+  { table: 'users', column: 'name', definition: 'TEXT' },
+  { table: 'users', column: 'avatar', definition: 'TEXT' },
+  { table: 'messages', column: 'reply', definition: 'TEXT' },
+  { table: 'messages', column: 'repliedAt', definition: 'TEXT' },
+  { table: 'users', column: 'coins', definition: 'INTEGER NOT NULL DEFAULT 0' },
+  // Last login / last page, shown to the teacher.
+  { table: 'users', column: 'lastLoginAt', definition: 'TEXT' },
+  { table: 'users', column: 'lastPagePath', definition: 'TEXT' },
+  { table: 'users', column: 'lastPageAt', definition: 'TEXT' },
+  // Every session carries the version it was issued with; raising it
+  // (password or account change) ends all older sessions.
+  { table: 'users', column: 'tokenVersion', definition: 'INTEGER NOT NULL DEFAULT 0' },
+  { table: 'projects', column: 'tags', definition: "TEXT DEFAULT '[]'" },
+  { table: 'projects', column: 'titleZh', definition: 'TEXT' },
+  { table: 'projects', column: 'titleDe', definition: 'TEXT' },
+  { table: 'projects', column: 'descriptionZh', definition: 'TEXT' },
+  { table: 'projects', column: 'descriptionDe', definition: 'TEXT' },
   // Final ("solution") Scratch project, revealed only after completion.
-  const hasFinalScratch = projectsInfo.some(col => col.name === 'finalScratchProjectId');
-  if (!hasFinalScratch) {
-    db.exec(`
-      ALTER TABLE projects ADD COLUMN finalScratchFileUrl TEXT;
-      ALTER TABLE projects ADD COLUMN finalScratchProjectId TEXT;
-    `);
-  }
-
+  { table: 'projects', column: 'finalScratchFileUrl', definition: 'TEXT' },
+  { table: 'projects', column: 'finalScratchProjectId', definition: 'TEXT' },
   // Homework projects: the article stays closed until the student hands in a
   // file that the system can test.
-  const hasProjectType = projectsInfo.some(col => col.name === 'projectType');
-  if (!hasProjectType) {
-    db.exec(`
-      ALTER TABLE projects ADD COLUMN projectType TEXT NOT NULL DEFAULT 'lesson';
-      ALTER TABLE projects ADD COLUMN homeworkInstructions TEXT DEFAULT '';
-      ALTER TABLE projects ADD COLUMN homeworkChecks TEXT DEFAULT '[]';
-    `);
-  }
-
-  // Free-form assignment hand-in (screenshot/URL/text), independent of the
-  // homework-file gating above and available on any project type.
-  const hasAssignmentInstructions = projectsInfo.some(col => col.name === 'assignmentInstructions');
-  if (!hasAssignmentInstructions) {
-    db.exec(`
-      ALTER TABLE projects ADD COLUMN assignmentInstructions TEXT DEFAULT '';
-    `);
-  }
-
+  { table: 'projects', column: 'projectType', definition: "TEXT NOT NULL DEFAULT 'lesson'" },
+  { table: 'projects', column: 'homeworkInstructions', definition: "TEXT DEFAULT ''" },
+  { table: 'projects', column: 'homeworkChecks', definition: "TEXT DEFAULT '[]'" },
+  // Free-form assignment hand-in (screenshot/URL/text), on any project type.
+  { table: 'projects', column: 'assignmentInstructions', definition: "TEXT DEFAULT ''" },
   // Interactive version of a lesson: an uploaded widget (HTML/zip) that the
   // classroom opens by default instead of the article.
-  const hasInteractiveWidgetId = projectsInfo.some(col => col.name === 'interactiveWidgetId');
-  if (!hasInteractiveWidgetId) {
-    db.exec(`
-      ALTER TABLE projects ADD COLUMN interactiveWidgetId INTEGER;
-    `);
-  }
-
+  { table: 'projects', column: 'interactiveWidgetId', definition: 'INTEGER' },
   // Which lesson types the classroom offers: 'both' (tabs), 'interactive' or 'article'.
-  if (!projectsInfo.some(col => col.name === 'lessonDisplay')) {
-    db.exec(`ALTER TABLE projects ADD COLUMN lessonDisplay TEXT DEFAULT 'both';`);
-  }
-}
-
-// Migrate widgets table: 'tool' widgets appear in the student tool library,
-// 'lesson' widgets are interactive lesson versions attached to a project and
-// must not be listed there.
-const widgetsInfo = db.pragma('table_info(widgets)') as any[];
-if (widgetsInfo.length > 0 && !widgetsInfo.some(col => col.name === 'kind')) {
-  db.exec(`
-    ALTER TABLE widgets ADD COLUMN kind TEXT NOT NULL DEFAULT 'tool';
-  `);
-}
-
-// Migrate project_segments table: add multi-lang columns
-const segmentsInfo = db.pragma('table_info(project_segments)') as any[];
-if (segmentsInfo.length > 0) {
-  const hasContentZh = segmentsInfo.some(col => col.name === 'contentZh');
-  if (!hasContentZh) {
-    db.exec(`
-      ALTER TABLE project_segments ADD COLUMN titleZh TEXT;
-      ALTER TABLE project_segments ADD COLUMN titleDe TEXT;
-      ALTER TABLE project_segments ADD COLUMN contentZh TEXT;
-      ALTER TABLE project_segments ADD COLUMN contentDe TEXT;
-      ALTER TABLE project_segments ADD COLUMN quizzesZh TEXT DEFAULT '[]';
-      ALTER TABLE project_segments ADD COLUMN quizzesDe TEXT DEFAULT '[]';
-    `);
-  }
-}
+  { table: 'projects', column: 'lessonDisplay', definition: "TEXT DEFAULT 'both'" },
+  // 'tool' widgets appear in the student tool library; 'lesson' widgets are
+  // interactive lesson versions attached to a project and are not listed there.
+  { table: 'widgets', column: 'kind', definition: "TEXT NOT NULL DEFAULT 'tool'" },
+  { table: 'project_segments', column: 'titleZh', definition: 'TEXT' },
+  { table: 'project_segments', column: 'titleDe', definition: 'TEXT' },
+  { table: 'project_segments', column: 'contentZh', definition: 'TEXT' },
+  { table: 'project_segments', column: 'contentDe', definition: 'TEXT' },
+  { table: 'project_segments', column: 'quizzesZh', definition: "TEXT DEFAULT '[]'" },
+  { table: 'project_segments', column: 'quizzesDe', definition: "TEXT DEFAULT '[]'" },
+  // Student group membership.
+  { table: 'users', column: 'groupId', definition: 'INTEGER REFERENCES student_groups(id) ON DELETE SET NULL' },
+  // Throwaway student accounts a teacher switches into to test the student
+  // view; hidden from teacher lists, deleted when the teacher switches back.
+  { table: 'users', column: 'isPreview', definition: 'INTEGER NOT NULL DEFAULT 0' },
+]);
 
 // Migrate projects content to segments
 try {
@@ -408,77 +328,78 @@ try {
   console.error('Error migrating to project_segments:', error);
 }
 
-// One-time migration: consolidate to a single language (German).
-// Earlier versions stored German in the *De columns via a language tab, while the
-// base columns held the default (Chinese/English) text. The app now uses the base
-// columns as the single source of truth, so promote any German content into them.
-const schemaVersion = db.pragma('user_version', { simple: true }) as number;
-if (schemaVersion < 1) {
-  try {
-    db.exec(`
+// One-time changes, numbered. Append new ones with the next version.
+runMigrations(db, [
+  {
+    // Consolidate to a single language (German). Earlier versions stored German
+    // in the *De columns via a language tab, while the base columns held the
+    // default text. The base columns are now the single source of truth.
+    version: 1,
+    name: 'German (*De) content into base columns',
+    up: d => d.exec(`
       UPDATE projects SET title = titleDe WHERE titleDe IS NOT NULL AND trim(titleDe) != '';
       UPDATE projects SET description = descriptionDe WHERE descriptionDe IS NOT NULL AND trim(descriptionDe) != '';
       UPDATE project_segments SET title = titleDe WHERE titleDe IS NOT NULL AND trim(titleDe) != '';
       UPDATE project_segments SET content = contentDe WHERE contentDe IS NOT NULL AND trim(contentDe) != '';
       UPDATE project_segments SET quizzes = quizzesDe WHERE quizzesDe IS NOT NULL AND quizzesDe != '' AND quizzesDe != '[]';
-    `);
-    db.pragma('user_version = 1');
-    console.log('Migrated German (*De) content into base columns.');
-  } catch (error) {
-    console.error('Error consolidating language columns:', error);
-  }
-}
-
-// One-time migration: retroactively pay the homework-submission coin.
-// The coin used to be gated on the automatic test passing; it now fires on
-// any hand-in. A submission recorded under the old rule that never passed
-// has no coin_transaction at all, so without this backfill those students
-// would only get paid if they resubmit. One row per (user, project) pair
-// that has at least one submission but no matching transaction yet.
-if (schemaVersion < 2) {
-  try {
-    const unpaid = db.prepare(`
-      SELECT DISTINCT hs.userId, hs.projectId
-      FROM homework_submissions hs
-      WHERE NOT EXISTS (
-        SELECT 1 FROM coin_transactions ct
-        WHERE ct.userId = hs.userId
-          AND ct.refId = CAST(hs.projectId AS TEXT)
-          AND ct.refType IN ('homework_submit', 'homework_pass')
-      )
-    `).all() as { userId: number; projectId: number }[];
-
-    if (unpaid.length > 0) {
-      const insertTx = db.prepare(
+    `),
+  },
+  {
+    // Retroactively pay the homework-submission coin. The coin used to be
+    // gated on the automatic test passing; it now fires on any hand-in. One
+    // coin per (user, project) pair with a submission but no transaction yet.
+    version: 2,
+    name: 'backfill homework-submission coins',
+    up: d => {
+      const unpaid = d.prepare(`
+        SELECT DISTINCT hs.userId, hs.projectId
+        FROM homework_submissions hs
+        WHERE NOT EXISTS (
+          SELECT 1 FROM coin_transactions ct
+          WHERE ct.userId = hs.userId
+            AND ct.refId = CAST(hs.projectId AS TEXT)
+            AND ct.refType IN ('homework_submit', 'homework_pass')
+        )
+      `).all() as { userId: number; projectId: number }[];
+      const insertTx = d.prepare(
         "INSERT INTO coin_transactions (userId, amount, reason, refType, refId) VALUES (?, 1, 'Hausaufgabe abgegeben (nachträglich)', 'homework_submit', ?)"
       );
-      const bumpCoins = db.prepare('UPDATE users SET coins = coins + 1 WHERE id = ?');
-      const backfill = db.transaction((rows: typeof unpaid) => {
-        for (const row of rows) {
-          insertTx.run(row.userId, String(row.projectId));
-          bumpCoins.run(row.userId);
-        }
-      });
-      backfill(unpaid);
-      console.log(`Backfilled the homework-submission coin for ${unpaid.length} student/project pair(s).`);
-    }
-    db.pragma('user_version = 2');
-  } catch (error) {
-    console.error('Error backfilling homework-submission coins:', error);
-  }
-}
-
-// Migrate users table: add student group membership
-if (!tableInfo.some(col => col.name === 'groupId')) {
-  db.exec('ALTER TABLE users ADD COLUMN groupId INTEGER REFERENCES student_groups(id) ON DELETE SET NULL;');
-}
-
-// Migrate users table: throwaway student accounts a teacher switches into to
-// test the student view. They are hidden from every teacher list and deleted
-// (with everything they created) when the teacher switches back.
-if (!tableInfo.some(col => col.name === 'isPreview')) {
-  db.exec('ALTER TABLE users ADD COLUMN isPreview INTEGER NOT NULL DEFAULT 0;');
-}
+      const bumpCoins = d.prepare('UPDATE users SET coins = coins + 1 WHERE id = ?');
+      for (const row of unpaid) {
+        insertTx.run(row.userId, String(row.projectId));
+        bumpCoins.run(row.userId);
+      }
+    },
+  },
+  {
+    // interactive_lesson_state was first created without the projectId
+    // foreign key; CREATE TABLE IF NOT EXISTS never adds it to an existing
+    // table, so rebuild it once (dropping rows of deleted projects).
+    version: 3,
+    name: 'interactive_lesson_state cascades with its project',
+    up: d => {
+      const fks = d.pragma('foreign_key_list(interactive_lesson_state)') as { table: string }[];
+      if (fks.some(fk => fk.table === 'projects')) return;
+      d.exec(`
+        CREATE TABLE interactive_lesson_state_new (
+          userId INTEGER NOT NULL,
+          projectId INTEGER NOT NULL,
+          state TEXT NOT NULL,
+          updatedAt TEXT NOT NULL DEFAULT (datetime('now')),
+          PRIMARY KEY (userId, projectId),
+          FOREIGN KEY (userId) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (projectId) REFERENCES projects(id) ON DELETE CASCADE
+        );
+        INSERT INTO interactive_lesson_state_new (userId, projectId, state, updatedAt)
+          SELECT s.userId, s.projectId, s.state, s.updatedAt FROM interactive_lesson_state s
+          WHERE EXISTS (SELECT 1 FROM projects p WHERE p.id = s.projectId)
+            AND EXISTS (SELECT 1 FROM users u WHERE u.id = s.userId);
+        DROP TABLE interactive_lesson_state;
+        ALTER TABLE interactive_lesson_state_new RENAME TO interactive_lesson_state;
+      `);
+    },
+  },
+]);
 
 // Seed initial data if empty
 const adminUsername = process.env.ADMIN_USERNAME || 'teacher';
