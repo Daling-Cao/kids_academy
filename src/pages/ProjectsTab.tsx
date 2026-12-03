@@ -176,13 +176,27 @@ export default function ProjectsTab() {
             .catch(err => console.error('Failed to fetch buildings:', err));
     };
 
+    // The server says why a save was refused (e.g. no building chosen); show it
+    // instead of failing silently.
+    const reportSaveFailure = async (response: Response, fallback: string) => {
+        let message = fallback;
+        try {
+            const data = await response.json();
+            if (typeof data?.message === 'string' && data.message) message = data.message;
+        } catch { /* keep the fallback */ }
+        window.alert(message);
+    };
+
     const handleAddProject = async (e: React.FormEvent) => {
         e.preventDefault();
         const response = await authFetch('/api/projects', {
             method: 'POST',
             body: JSON.stringify(newProject)
         });
-        if (!response.ok) throw new Error(`Failed to save project (${response.status})`);
+        if (!response.ok) {
+            await reportSaveFailure(response, `Speichern fehlgeschlagen (${response.status}).`);
+            return;
+        }
         const data = await response.json();
         if (!data.id) throw new Error('Saved project ID is missing');
 
@@ -200,7 +214,10 @@ export default function ProjectsTab() {
             method: 'PUT',
             body: JSON.stringify(editingProject)
         });
-        if (!response.ok) throw new Error(`Failed to update project (${response.status})`);
+        if (!response.ok) {
+            await reportSaveFailure(response, `Speichern fehlgeschlagen (${response.status}).`);
+            return;
+        }
         setShowSaveConfirmation(true);
         fetchProjects();
     };

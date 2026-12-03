@@ -5,6 +5,7 @@ import type { Response } from 'express';
 import db from '../src/db.ts';
 import { MAX_SEGMENT_QUIZZES, WRONG_TRIES_FOR_PENALTY, revealAnswer, withoutAnswer } from '../src/lib/quizScoring.ts';
 import { type AuthRequest, isRealTeacher } from './auth.ts';
+import { homeworkContentUnlocked } from './homework.ts';
 import { syncProjectCompletion, wrongCounts } from './progress.ts';
 
 // A building is visible unless the student's own setting hides it, or —
@@ -88,6 +89,19 @@ export const canOpenProject = (user: AuthRequest['user'], projectId: string | nu
   if (!isBuildingVisibleTo(user.id, project.buildingId)) return false;
   const state = projectStatesFor(user.id, project.buildingId).get(Number(project.id));
   return !!state && state !== 'locked';
+};
+
+// Whether `user` may load the pages of widget `widgetId`. Tool widgets are for
+// every logged-in user; an interactive lesson page is lesson content, so a
+// student needs a project using it that they may open (and, for homework,
+// whose article is unlocked) — the same rule as GET /api/projects/:id.
+export const canViewWidget = (user: AuthRequest['user'], widgetId: string | number): boolean => {
+  if (!user) return false;
+  if (isRealTeacher(user)) return true;
+  const widget = db.prepare('SELECT kind FROM widgets WHERE id = ?').get(widgetId) as { kind: string } | undefined;
+  if (!widget || widget.kind !== 'lesson') return true;
+  const projects = db.prepare('SELECT * FROM projects WHERE interactiveWidgetId = ?').all(widgetId) as any[];
+  return projects.some(p => canOpenProject(user, p.id) && homeworkContentUnlocked(user, p));
 };
 
 // Sends the refusal and returns false when the project is not open to the user.

@@ -7,8 +7,9 @@ import path from 'path';
 import fs from 'fs';
 import db from './src/db.ts';
 import { createServer as createViteServer } from 'vite';
-import { isTeacherSession } from './server/auth.ts';
-import { uploadsDir, widgetsDir } from './server/config.ts';
+import { canViewWidget } from './server/access.ts';
+import { getCookie, isTeacherSession, readSession } from './server/auth.ts';
+import { AUTH_COOKIE_NAME, uploadsDir, widgetsDir } from './server/config.ts';
 import { LESSON_BRIDGE } from './server/lessonBridge.ts';
 import { registerSessionRoutes } from './server/routes/session.ts';
 import { registerAccountRoutes } from './server/routes/account.ts';
@@ -62,6 +63,38 @@ async function startServer() {
   // application's origin or use the HttpOnly session cookie against /api/*.
   // Interactive lesson pages get the classroom bridge injected (see LESSON_BRIDGE).
   const widgetCsp = "sandbox allow-scripts allow-forms allow-downloads allow-modals; object-src 'none'; base-uri 'none'";
+
+  // A widget's entry page (the one the classroom or tool library opens) needs
+  // a session, and an interactive lesson's entry page needs access to a lesson
+  // that uses it (see canViewWidget). That request comes from the app page,
+  // so it carries the session cookie. Everything else in the widget folder —
+  // images, scripts and pages the lesson embeds itself (e.g. breadboard.html)
+  // — stays reachable: requests from inside the sandboxed page have an opaque
+  // origin and never carry the cookie.
+  const caseless = process.platform === 'win32';
+  app.use('/widget-files/:id', (req: Request, res: Response, next: NextFunction) => {
+    const widget = db.prepare('SELECT entryFile FROM widgets WHERE id = ?').get(req.params.id) as { entryFile: string | null } | undefined;
+    if (!widget) return next();
+    const folder = path.join(widgetsDir, String(req.params.id));
+    let rel: string;
+    try { rel = decodeURIComponent(req.path); } catch { return next(); }
+    let requested = path.resolve(folder, '.' + rel);
+    if (requested === folder) requested = path.join(folder, 'index.html'); // directory → its index page
+    const entry = path.resolve(folder, widget.entryFile || 'index.html');
+    const same = caseless ? requested.toLowerCase() === entry.toLowerCase() : requested === entry;
+    if (!same) return next();
+    const user = readSession(getCookie(req, AUTH_COOKIE_NAME));
+    if (!user) {
+      res.status(401).type('text/plain').send('Bitte zuerst anmelden.');
+      return;
+    }
+    if (!canViewWidget(user, req.params.id)) {
+      res.status(403).type('text/plain').send('Diese Lektion ist noch gesperrt.');
+      return;
+    }
+    next();
+  });
+
   app.get('/widget-files/:id/*', (req: Request, res: Response, next: NextFunction) => {
     const rel = (req.params as any)[0] as string;
     if (!/\.html?$/i.test(rel)) return next();
