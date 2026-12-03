@@ -9,6 +9,7 @@ import WidgetModal from '../components/WidgetModal';
 import HomeworkPanel from '../components/HomeworkPanel';
 import AssignmentPanel from '../components/AssignmentPanel';
 import AskTeacherDialog from '../components/AskTeacherDialog';
+import { useInteractiveLesson } from '../hooks/useInteractiveLesson';
 import type { User, Project, Quiz, HomeworkStatus, AssignmentSubmission } from '../types';
 import { useI18n } from '../i18n';
 
@@ -36,11 +37,6 @@ export default function Classroom({ user }: { user: User }) {
   const [view, setView] = useState<'interactive' | 'article'>('article');
   const contentRef = useRef<HTMLDivElement>(null);
   const [askText, setAskText] = useState<string | null>(null);
-  // What the interactive page reported through its postMessage bridge.
-  const [interactiveHasQuiz, setInteractiveHasQuiz] = useState(false);
-  const [interactiveQuizDone, setInteractiveQuizDone] = useState(false);
-  // Set once the page reports its reading position; null means it never does.
-  const [interactiveAtEnd, setInteractiveAtEnd] = useState<boolean | null>(null);
   // Quiz reports and completions go to the server one after another, so a
   // completion is only judged once every wrong try before it has been counted.
   const quizQueue = useRef<Promise<unknown>>(Promise.resolve());
@@ -49,115 +45,14 @@ export default function Classroom({ user }: { user: User }) {
     quizQueue.current = next.catch(() => undefined);
     return next;
   };
-  // Replaying a finished lesson: bumping the key reloads the iframe with a clean slate.
-  const [replayKey, setReplayKey] = useState(0);
   // Completed article segments the student chose to practice again.
   const [practiceSegs, setPracticeSegs] = useState<Record<number, boolean>>({});
-  const interactiveFrame = useRef<HTMLIFrameElement>(null);
-  const completedRef = useRef(false);
-  completedRef.current = completed;
-
-  // Tell the lesson page whether it is completed, so it can unlock its chapters.
-  const sendLessonState = () => {
-    interactiveFrame.current?.contentWindow?.postMessage({ source: 'kidsacademy-host', type: 'state', completed }, '*');
-  };
-  useEffect(sendLessonState, [completed]);
 
   useEffect(() => {
-    setInteractiveHasQuiz(false);
-    setInteractiveQuizDone(false);
-    setInteractiveAtEnd(null);
-    setReplayKey(0);
     setPracticeSegs({});
     setQuizFeedback({});
     setQuizReveal({});
   }, [id]);
-
-  // Where the learner is inside the interactive page (KidsAcademy.saveState /
-  // loadState). The sandboxed page has no storage, so we keep it on the server.
-  const lessonStateRef = useRef<{ loaded: boolean; state: string | null; waiting: boolean }>({ loaded: false, state: null, waiting: false });
-  const pendingLessonState = useRef<string | null | undefined>(undefined);
-  const lessonStateTimer = useRef<number | null>(null);
-  const replyLessonState = () => {
-    interactiveFrame.current?.contentWindow?.postMessage({ source: 'kidsacademy-host', type: 'lessonState', state: lessonStateRef.current.state }, '*');
-  };
-  const flushLessonStateRef = useRef<(keepalive?: boolean) => void>(() => undefined);
-
-  useEffect(() => {
-    lessonStateRef.current = { loaded: false, state: null, waiting: false };
-    pendingLessonState.current = undefined;
-    let alive = true;
-    authFetch(`/api/student/projects/${id}/lesson-state/${user.id}`)
-      .then(res => (res.ok ? res.json() : { state: null }))
-      .catch(() => ({ state: null }))
-      .then((d: any) => {
-        if (!alive) return;
-        const cur = lessonStateRef.current;
-        cur.loaded = true;
-        // A save that arrived while loading is newer than the stored one.
-        if (pendingLessonState.current === undefined) cur.state = typeof d?.state === 'string' ? d.state : null;
-        if (cur.waiting) { cur.waiting = false; replyLessonState(); }
-      });
-    const flush = (keepalive = false) => {
-      if (lessonStateTimer.current) { clearTimeout(lessonStateTimer.current); lessonStateTimer.current = null; }
-      const state = pendingLessonState.current;
-      if (state === undefined) return;
-      pendingLessonState.current = undefined;
-      authFetch(`/api/student/projects/${id}/lesson-state`, {
-        method: 'PUT',
-        keepalive,
-        body: JSON.stringify({ userId: user.id, state }),
-      }).catch(err => console.error('Failed to save lesson state', err));
-    };
-    flushLessonStateRef.current = flush;
-    const onHide = () => flush(true);
-    window.addEventListener('pagehide', onHide);
-    return () => {
-      alive = false;
-      window.removeEventListener('pagehide', onHide);
-      flush(true);
-    };
-  }, [id, user.id]);
-
-  // The interactive page is sandboxed and can only talk to us via postMessage.
-  useEffect(() => {
-    const onMessage = (e: MessageEvent) => {
-      const m = e.data;
-      // Sandboxed frames have the opaque origin "null".
-      if (e.origin !== 'null' || !m || m.source !== 'kidsacademy') return;
-      if (m.type === 'ask') {
-        setAskText(String(m.text || '').slice(0, 600));
-      } else if (m.type === 'saveState') {
-        // Only the lesson page itself, not a widget opened over it.
-        if (e.source !== interactiveFrame.current?.contentWindow) return;
-        if (typeof m.state !== 'string' || m.state.length > 20000) return;
-        lessonStateRef.current.state = m.state;
-        pendingLessonState.current = m.state;
-        if (lessonStateTimer.current) clearTimeout(lessonStateTimer.current);
-        lessonStateTimer.current = window.setTimeout(() => flushLessonStateRef.current(), 800);
-      } else if (m.type === 'loadState') {
-        if (e.source !== interactiveFrame.current?.contentWindow) return;
-        if (lessonStateRef.current.loaded) replyLessonState();
-        else lessonStateRef.current.waiting = true;
-      } else if (m.type === 'progress') {
-        setInteractiveAtEnd(!!m.atEnd);
-      } else if (m.type === 'hasQuiz') {
-        setInteractiveHasQuiz(true);
-      } else if (m.type === 'answer') {
-        setInteractiveHasQuiz(true);
-        // The server counts wrong tries (same rule as the article quiz: a
-        // question that needed two wrong tries means no coin for this lesson).
-        if (!completedRef.current) reportInteractiveAnswerRef.current(!!m.correct, String(m.id ?? ''));
-      } else if (m.type === 'finished') {
-        setInteractiveHasQuiz(true);
-        setInteractiveQuizDone(true);
-        if (completedRef.current) return;
-        handleCompleteProjectRef.current();
-      }
-    };
-    window.addEventListener('message', onMessage);
-    return () => window.removeEventListener('message', onMessage);
-  }, []);
 
   useEffect(() => {
     setLoading(true);
@@ -210,30 +105,22 @@ export default function Classroom({ user }: { user: User }) {
     }
   };
 
-  // The message listener is registered once; it must always call the latest handler.
-  const handleCompleteProjectRef = useRef(handleCompleteProject);
-  handleCompleteProjectRef.current = handleCompleteProject;
-
   const reportInteractiveAnswer = (correct: boolean, question: string) => {
     enqueue(() => authFetch(`/api/student/projects/${id}/quiz-answer`, {
       method: 'POST',
       body: JSON.stringify({ userId: user.id, correct, question })
     })).catch(err => console.error('Failed to report quiz answer', err));
   };
-  const reportInteractiveAnswerRef = useRef(reportInteractiveAnswer);
-  reportInteractiveAnswerRef.current = reportInteractiveAnswer;
 
-  // Practice a finished lesson again. Completion and the coin are already
-  // recorded server-side, so replaying never changes progress or rewards.
-  const handleReplayInteractive = () => {
-    setInteractiveQuizDone(false);
-    setInteractiveAtEnd(null);
-    // Replaying starts at the beginning, so forget the saved position.
-    lessonStateRef.current.state = null;
-    pendingLessonState.current = null;
-    flushLessonStateRef.current();
-    setReplayKey(k => k + 1);
-  };
+  // The interactive lesson page (sandboxed iframe) and its postMessage bridge.
+  const lesson = useInteractiveLesson({
+    projectId: id,
+    userId: user.id,
+    completed,
+    onAsk: setAskText,
+    onAnswer: reportInteractiveAnswer,
+    onFinished: () => handleCompleteProject(),
+  });
 
   const handleReplaySegment = (segId: number) => {
     setPracticeSegs(prev => ({ ...prev, [segId]: true }));
@@ -382,7 +269,7 @@ export default function Classroom({ user }: { user: User }) {
   const interactiveOnly = !!interactive && display === 'interactive' && !isHomework;
   const showInteractive = !!interactive && (interactiveOnly || view === 'interactive');
   // With a quiz the lesson completes by finishing it; without one the button appears on the last page.
-  const showFinishButton = completed || interactiveQuizDone || (!interactiveHasQuiz && interactiveAtEnd !== false);
+  const showFinishButton = completed || lesson.quizDone || (!lesson.hasQuiz && lesson.atEnd !== false);
   // The bar below the lesson is only worth its space when it has a button to offer.
   const showLessonBar = showFinishButton || !interactiveOnly;
 
@@ -452,9 +339,9 @@ export default function Classroom({ user }: { user: User }) {
           <div>
             {/* Sandboxed like every widget: scripts run, but no access to the app origin or /api/* */}
             <iframe
-              ref={interactiveFrame}
-              onLoad={sendLessonState}
-              key={`${interactive.id}-${replayKey}`}
+              ref={lesson.frameRef}
+              onLoad={lesson.onFrameLoad}
+              key={`${interactive.id}-${lesson.replayKey}`}
               src={`/widget-files/${interactive.id}/${interactive.entryFile || 'index.html'}`}
               title={interactive.name}
               className="block w-full border-0"
@@ -464,7 +351,7 @@ export default function Classroom({ user }: { user: User }) {
             />
             {showLessonBar && <div className="flex flex-wrap items-center justify-between gap-4 border-t-2 border-orange-100 bg-orange-50/60 px-6 py-4">
               <p className="min-w-0 flex-1 text-stone-600 font-medium">
-                {completed ? t.interactiveCompletedHint : interactiveHasQuiz ? t.interactiveQuizHint : t.interactiveFinishHint}
+                {completed ? t.interactiveCompletedHint : lesson.hasQuiz ? t.interactiveQuizHint : t.interactiveFinishHint}
               </p>
               <div className="flex flex-wrap items-center gap-2">
                 <button
@@ -474,7 +361,7 @@ export default function Classroom({ user }: { user: User }) {
                   {t.interactiveAskTeacher}
                 </button>
                 {completed && <button
-                  onClick={handleReplayInteractive}
+                  onClick={lesson.replay}
                   className="rounded-xl border-2 border-orange-200 bg-white px-4 py-2 font-bold text-orange-700 hover:bg-orange-50"
                 >
                   {t.restartLesson}
@@ -482,7 +369,7 @@ export default function Classroom({ user }: { user: User }) {
                 {/* With a quiz, the lesson completes by finishing it; the button only shows afterwards.
                     Without one it appears on the last page (or always, if the page never reports its position). */}
                 {showFinishButton && <button
-                  onClick={() => handleCompleteProject(interactiveHasQuiz && !interactiveQuizDone)}
+                  onClick={() => handleCompleteProject(lesson.hasQuiz && !lesson.quizDone)}
                   disabled={completed}
                   className={`flex items-center gap-2 rounded-xl px-5 py-2 font-bold shadow-md ${completed
                     ? 'cursor-default bg-green-500 text-white'

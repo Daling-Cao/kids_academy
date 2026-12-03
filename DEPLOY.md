@@ -293,7 +293,7 @@ pm2 restart kids-academy
 
 ### 数据库升级安全性说明
 
-应用的 `src/db.ts` 使用 `CREATE TABLE IF NOT EXISTS` 和 `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` 迁移策略，**不会删除现有数据**。每次重启只会在已有结构基础上追加新字段，不会清空数据。
+应用的 `src/db.ts` 在启动时自动迁移数据库，**不会删除现有数据**：新表用 `CREATE TABLE IF NOT EXISTS` 创建，新增字段按列表补齐（缺什么补什么），一次性的数据或表结构调整按编号执行（记录在 `PRAGMA user_version`，每个只执行一次，失败会回滚并在下次启动重试）。详见 `src/lib/migrations.ts`。
 
 ## 常用维护命令
 
