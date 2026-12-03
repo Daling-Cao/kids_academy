@@ -1,5 +1,6 @@
 import type { Express, Response } from 'express';
 import db from '../../src/db.ts';
+import { gradePick } from '../../src/lib/interactiveAnswers.ts';
 import { hasActiveInteractiveVersion } from '../../src/lib/lessonExport.ts';
 import { WRONG_TRIES_FOR_PENALTY, cleanAnswer, cleanQuestionKey, gradeAnswers, revealAnswer, wrongPicks } from '../../src/lib/quizScoring.ts';
 import { isBuildingVisibleTo, projectStatesFor, requireOpenSegment, requireProjectOpen, segmentQuizzes, studentSegments } from '../access.ts';
@@ -7,6 +8,7 @@ import { hasAssignmentInstructions, parseAssignmentRow } from '../assignments.ts
 import { type AuthRequest, authMiddleware, isRealTeacher, studentSelfOnly } from '../auth.ts';
 import { buildHomeworkStatus, hasHandedInHomework, homeworkContentUnlocked, isHomeworkProject } from '../homework.ts';
 import { projectHasPenalty, recordWrongAnswer, segmentHasPenalty, syncProjectCompletion, wrongCounts } from '../progress.ts';
+import { allSolved, markSolved, projectAnswerKey } from '../interactiveQuiz.ts';
 import { getLessonWidgetIds } from '../projects.ts';
 
 export function registerStudentRoutes(app: Express): void {
@@ -99,25 +101,36 @@ export function registerStudentRoutes(app: Express): void {
       return;
     }
 
+    const existing = db.prepare('SELECT * FROM user_progress WHERE userId = ? AND projectId = ?').get(userId, projectId) as any;
+
     // Without an interactive version the lesson is its article: it is finished
     // by completing every published segment (whose quizzes the server grades),
-    // not by calling this route directly.
+    // not by calling this route directly. An interactive version whose page
+    // ships an answer key is finished by answering every question right
+    // (graded here, see interactive-check) — or through its article.
     const proj = db.prepare('SELECT id, interactiveWidgetId, lessonDisplay FROM projects WHERE id = ?').get(projectId) as any;
+    const segments = db.prepare(`
+      SELECT COUNT(*) AS total, SUM(CASE WHEN EXISTS (
+        SELECT 1 FROM user_segment_progress usp
+        WHERE usp.segmentId = ps.id AND usp.userId = ? AND usp.state = 'completed'
+      ) THEN 0 ELSE 1 END) AS open
+      FROM project_segments ps WHERE ps.projectId = ? AND ps.isPublished = 1
+    `).get(userId, projectId) as { total: number; open: number | null };
+    const articleDone = (segments.open ?? 0) === 0;
     if (!hasActiveInteractiveVersion(proj, getLessonWidgetIds())) {
-      const open = db.prepare(`
-        SELECT COUNT(*) AS c FROM project_segments ps
-        WHERE ps.projectId = ? AND ps.isPublished = 1 AND NOT EXISTS (
-          SELECT 1 FROM user_segment_progress usp
-          WHERE usp.segmentId = ps.id AND usp.userId = ? AND usp.state = 'completed'
-        )
-      `).get(projectId, userId) as { c: number };
-      if (open.c > 0) {
+      if (!articleDone) {
         res.status(403).json({ success: false, message: 'Bitte zuerst alle Abschnitte abschließen.' });
+        return;
+      }
+    } else if (existing?.state !== 'completed') {
+      const key = projectAnswerKey(projectId);
+      const viaArticle = segments.total > 0 && articleDone;
+      if (key && !viaArticle && !allSolved(userId, projectId, key)) {
+        res.status(403).json({ success: false, message: 'Bitte zuerst alle Fragen richtig beantworten.' });
         return;
       }
     }
 
-    const existing = db.prepare('SELECT * FROM user_progress WHERE userId = ? AND projectId = ?').get(userId, projectId) as any;
     if (existing) {
       db.prepare('UPDATE user_progress SET state = ? WHERE userId = ? AND projectId = ?').run('completed', userId, projectId);
     } else {
@@ -291,6 +304,49 @@ export function registerStudentRoutes(app: Express): void {
       recordWrongAnswer(userId, 'interactive', project.id, cleanQuestionKey(req.body.question));
     }
     res.json({ success: true });
+  });
+
+  // One pick in the quiz of an interactive lesson whose page ships an answer
+  // key (answers.json): graded here, the page never receives the key. Wrong
+  // picks count like in the article quiz; replays of a completed lesson are
+  // graded but not counted.
+  app.post('/api/student/projects/:projectId/interactive-check', authMiddleware, studentSelfOnly, (req: AuthRequest, res: Response) => {
+    const { projectId } = req.params;
+    const { userId } = req.body;
+    if (!userId) {
+      res.status(400).json({ success: false, message: 'userId required' });
+      return;
+    }
+    if (!requireProjectOpen(req, res, projectId)) return;
+    if (isHomeworkProject(projectId) && !hasHandedInHomework(userId, projectId)) {
+      res.status(403).json({ success: false, message: 'Bitte zuerst die Hausaufgabe abgeben.' });
+      return;
+    }
+    const key = projectAnswerKey(projectId);
+    if (!key) {
+      res.status(404).json({ success: false, message: 'Diese Lektion hat keinen Lösungsschlüssel.' });
+      return;
+    }
+    const questionId = cleanQuestionKey(req.body.questionId);
+    const correct = gradePick(key, questionId, req.body.answer);
+    if (correct === null) {
+      res.status(400).json({ success: false, message: 'Unbekannte Frage.' });
+      return;
+    }
+    const done = db.prepare(
+      "SELECT 1 FROM user_progress WHERE userId = ? AND projectId = ? AND state = 'completed'"
+    ).get(userId, projectId);
+    if (!done) {
+      if (correct) markSolved(userId, projectId, questionId);
+      else recordWrongAnswer(userId, 'interactive', projectId, questionId);
+    }
+    res.json({
+      success: true,
+      correct,
+      // The explanation usually gives the answer away: only once it was found.
+      why: correct ? key.get(questionId)!.why : undefined,
+      wrongAttempts: wrongCounts(userId, 'interactive', projectId)[questionId] || 0,
+    });
   });
 
   // Reading position inside an interactive lesson page (see LESSON_BRIDGE

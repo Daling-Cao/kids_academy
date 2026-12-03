@@ -4,6 +4,7 @@
 //   - tells the page whether the lesson is completed (it unlocks its chapters),
 //   - keeps the page's reading position on the server (saveState / loadState),
 //   - reports what the page says about its quiz and reading position,
+//   - has the server grade quiz picks of pages that ship no answer key,
 //   - hands questions, quiz answers and "finished" on to the classroom.
 import { useEffect, useRef, useState } from 'react';
 import { authFetch } from '../App';
@@ -38,6 +39,8 @@ export function useInteractiveLesson({ projectId, userId, completed, onAsk, onAn
   completedRef.current = completed;
   const callbacks = useRef({ onAsk, onAnswer, onFinished });
   callbacks.current = { onAsk, onAnswer, onFinished };
+  const ids = useRef({ projectId, userId });
+  ids.current = { projectId, userId };
 
   const post = (message: Record<string, unknown>) => {
     frameRef.current?.contentWindow?.postMessage({ source: 'kidsacademy-host', ...message }, '*');
@@ -117,6 +120,22 @@ export function useInteractiveLesson({ projectId, userId, completed, onAsk, onAn
         if (!fromLesson) return;
         if (stored.current.loaded) replyState();
         else stored.current.waiting = true;
+      } else if (m.type === 'check') {
+        // A quiz pick graded on the server (the page has no answer key).
+        if (!fromLesson) return;
+        const frame = e.source as Window;
+        const { projectId: pid, userId: uid } = ids.current;
+        authFetch(`/api/student/projects/${pid}/interactive-check`, {
+          method: 'POST',
+          body: JSON.stringify({ userId: uid, questionId: String(m.id ?? ''), answer: m.option }),
+        })
+          .then(res => (res.ok ? res.json() : null))
+          .catch(() => null)
+          .then((d: any) => {
+            const result = d?.success ? { correct: !!d.correct, why: typeof d.why === 'string' ? d.why : '', wrongAttempts: Number(d.wrongAttempts) || 0 } : null;
+            if (result) setHasQuiz(true);
+            frame.postMessage({ source: 'kidsacademy-host', type: 'checkResult', reqId: m.reqId, result }, '*');
+          });
       } else if (m.type === 'progress') {
         setAtEnd(!!m.atEnd);
       } else if (m.type === 'hasQuiz') {

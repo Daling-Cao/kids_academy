@@ -46,6 +46,7 @@ const STUDENT_ROUTES = new Set([
   'POST /api/student/segments/:segmentId/check',
   'POST /api/student/segments/:segmentId/complete',
   'POST /api/student/projects/:projectId/quiz-answer',
+  'POST /api/student/projects/:projectId/interactive-check',
   'GET /api/student/projects/:projectId/lesson-state/:userId',
   'PUT /api/student/projects/:projectId/lesson-state',
   'GET /api/student/projects/:projectId/homework/:userId',

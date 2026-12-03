@@ -112,6 +112,10 @@ Interactive versions are stored as widgets of kind `lesson` (`widgets.kind`), so
 
 Because the sandbox has no same-origin access, an interactive page must not rely on `localStorage`/cookies, on reading the parent page, or on opening popups (`target="_blank"` links do nothing).
 
+Access: the widget's entry page (`entryFile`) is only served to a logged-in user who may open a lesson using it; the files the page loads itself (images, scripts, embedded pages) are served without a session, because requests from the sandboxed page carry no cookie.
+
+Quiz answers: a lesson may ship its solutions in `answers.json` at the root of the zip (`{ "questions": { "q1": { "correct": [1], "why": "…" } } }`, see `src/lib/interactiveAnswers.ts`). The server never serves `answers.json`/`answers.js`; the page calls `KidsAcademy.check(questionId, optionIndex, fn)` and the server grades (`POST /api/student/projects/:id/interactive-check`), counts wrong tries and completes the lesson only once every question was answered right. Lessons built by the `interactive-lesson-creator` skill do this; pages without `answers.json` grade themselves as before.
+
 ## 📦 Exporting lessons (Markdown + images)
 
 In the teacher tab *Projekte* every lesson has a download button, every building header has *Alle Projekte herunterladen*, and *Nicht-interaktive herunterladen* exports every lesson that has no active interactive version yet (grouped by building — handy for turning them into interactive lessons). Lessons with an active interactive version carry a *🎮 Interaktiv* badge. All of them return a `.zip` in Obsidian format:

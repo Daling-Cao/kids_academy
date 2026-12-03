@@ -8,6 +8,7 @@ import fs from 'fs';
 import db from './src/db.ts';
 import { createServer as createViteServer } from 'vite';
 import { canViewWidget } from './server/access.ts';
+import { ANSWER_KEY_FILES } from './server/interactiveQuiz.ts';
 import { getCookie, isTeacherSession, readSession } from './server/auth.ts';
 import { AUTH_COOKIE_NAME, uploadsDir, widgetsDir } from './server/config.ts';
 import { LESSON_BRIDGE } from './server/lessonBridge.ts';
@@ -64,6 +65,7 @@ async function startServer() {
   // Interactive lesson pages get the classroom bridge injected (see LESSON_BRIDGE).
   const widgetCsp = "sandbox allow-scripts allow-forms allow-downloads allow-modals; object-src 'none'; base-uri 'none'";
 
+  // A widget's answer key (answers.json / answers.js) is never served.
   // A widget's entry page (the one the classroom or tool library opens) needs
   // a session, and an interactive lesson's entry page needs access to a lesson
   // that uses it (see canViewWidget). That request comes from the app page,
@@ -80,9 +82,13 @@ async function startServer() {
     try { rel = decodeURIComponent(req.path); } catch { return next(); }
     let requested = path.resolve(folder, '.' + rel);
     if (requested === folder) requested = path.join(folder, 'index.html'); // directory → its index page
-    const entry = path.resolve(folder, widget.entryFile || 'index.html');
-    const same = caseless ? requested.toLowerCase() === entry.toLowerCase() : requested === entry;
-    if (!same) return next();
+    const same = (a: string, b: string) => (caseless ? a.toLowerCase() === b.toLowerCase() : a === b);
+    // The answer key of an interactive lesson is graded on the server only.
+    if (ANSWER_KEY_FILES.some(f => same(requested, path.join(folder, f)))) {
+      res.status(404).type('text/plain').send('Not found');
+      return;
+    }
+    if (!same(requested, path.resolve(folder, widget.entryFile || 'index.html'))) return next();
     const user = readSession(getCookie(req, AUTH_COOKIE_NAME));
     if (!user) {
       res.status(401).type('text/plain').send('Bitte zuerst anmelden.');

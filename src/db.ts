@@ -145,6 +145,19 @@ db.exec(`
     FOREIGN KEY (projectId) REFERENCES projects(id) ON DELETE CASCADE
   );
 
+  -- Questions of an interactive lesson a student answered right, graded on
+  -- the server against the lesson's answers.json. Completing such a lesson
+  -- requires all of them.
+  CREATE TABLE IF NOT EXISTS interactive_quiz_solved (
+    userId INTEGER NOT NULL,
+    projectId INTEGER NOT NULL,
+    question TEXT NOT NULL,
+    solvedAt TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (userId, projectId, question),
+    FOREIGN KEY (userId) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (projectId) REFERENCES projects(id) ON DELETE CASCADE
+  );
+
   CREATE TABLE IF NOT EXISTS coin_transactions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     userId INTEGER NOT NULL,

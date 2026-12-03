@@ -9,8 +9,9 @@
 export const LESSON_BRIDGE = `<script>(function(){
 if(window.KidsAcademy)return;
 function send(m){m.source='kidsacademy';try{window.top.postMessage(m,'*');}catch(e){}}
-var cbs=[],loadCbs=[];
+var cbs=[],loadCbs=[],checkCbs={},checkSeq=0;
 window.addEventListener('message',function(e){var m=e.data;if(e.source!==window.parent||!m||m.source!=='kidsacademy-host')return;
+if(m.type==='checkResult'){var f=checkCbs[m.reqId];delete checkCbs[m.reqId];if(f){try{f(m.result||null);}catch(x){}}return;}
 if(m.type==='lessonState'){var o=null;try{o=m.state?JSON.parse(m.state):null;}catch(x){o=null;}var l=loadCbs;loadCbs=[];l.forEach(function(f){try{f(o);}catch(x){}});return;}
 if(m.type!=='state')return;window.KidsAcademy.completed=!!m.completed;cbs.forEach(function(f){try{f(!!m.completed);}catch(x){}});});
 window.KidsAcademy={
@@ -20,6 +21,9 @@ window.KidsAcademy={
   answer:function(correct,id){send({type:"answer",correct:!!correct,id:String(id==null?"":id)});},
   // Report where the learner is; atEnd=true on the last page of a lesson without a quiz.
   progress:function(atEnd){send({type:'progress',atEnd:!!atEnd});},
+  // Let the server grade one pick against the lesson's answers.json (the page has no answer key):
+  // fn({correct, why, wrongAttempts}) or fn(null) when it cannot be graded. Report no answer() for it.
+  check:function(id,option,fn){var r=++checkSeq;checkCbs[r]=fn||function(){};send({type:'check',reqId:r,id:String(id==null?'':id),option:option});},
   // Report that the quiz is finished.
   finished:function(){send({type:"finished"});},
   // Called with true once the learner has completed this lesson (also after a reload), so the page can unlock its navigation.
