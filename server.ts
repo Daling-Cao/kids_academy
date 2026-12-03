@@ -18,7 +18,17 @@ import {
 } from './src/lib/homeworkTests.ts';
 import { normalizeChecks } from './src/lib/homeworkChecks.ts';
 import { buildLessonExport, hasActiveInteractiveVersion, safeFileName } from './src/lib/lessonExport.ts';
-import { MAX_SEGMENT_QUIZZES, cleanQuestionKey, gradeAnswers, hasPenalty } from './src/lib/quizScoring.ts';
+import {
+  MAX_SEGMENT_QUIZZES,
+  WRONG_TRIES_FOR_PENALTY,
+  cleanAnswer,
+  cleanQuestionKey,
+  gradeAnswers,
+  hasPenalty,
+  revealAnswer,
+  withoutAnswer,
+  wrongPicks,
+} from './src/lib/quizScoring.ts';
 
 // JWT secret — required in all environments
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -1004,6 +1014,100 @@ async function startServer() {
     return !row || row.isVisible === 1;
   };
 
+  // The door state of every project in a building for one student: locked by
+  // the teacher, otherwise the student's own progress, otherwise open once the
+  // project before it is completed. The hallway shows exactly these states,
+  // and every student route that serves or changes a project checks them.
+  const projectStatesFor = (userId: string | number, buildingId: string | number): Map<number, string> => {
+    const projects = db.prepare('SELECT id, isLocked FROM projects WHERE buildingId = ? ORDER BY orderIndex ASC').all(buildingId) as any[];
+    // Heal any project whose segments are all done but whose project state lags behind.
+    projects.forEach(p => syncProjectCompletion(userId, p.id));
+    const progress = new Map(
+      (db.prepare('SELECT projectId, state FROM user_progress WHERE userId = ?').all(userId) as any[])
+        .map(r => [Number(r.projectId), r.state as string])
+    );
+    const states = new Map<number, string>();
+    let previousCompleted = true;
+    for (const p of projects) {
+      const own = progress.get(Number(p.id));
+      const state = p.isLocked ? 'locked' : own ? own : previousCompleted ? 'unlocked' : 'locked';
+      states.set(Number(p.id), state);
+      previousCompleted = state === 'completed';
+    }
+    return states;
+  };
+
+  const isRealTeacher = (user: AuthRequest['user']) => user?.role === 'teacher' && !user?.previewBy;
+
+  // The graded questions of a segment row (as stored, answer key included).
+  const segmentQuizzes = (seg: { quizzes: string }): any[] => {
+    let quizzes: any[] = [];
+    try { quizzes = JSON.parse(seg.quizzes); } catch { quizzes = []; }
+    return (Array.isArray(quizzes) ? quizzes : []).slice(0, MAX_SEGMENT_QUIZZES);
+  };
+
+  // What a student receives of a project's segments: only published ones,
+  // teacher-locked ones without content, and quizzes without their answers —
+  // a question's answer only comes along once the segment is completed or the
+  // question needed two wrong tries (the classroom then shows it anyway).
+  const studentSegments = (userId: number, segments: any[]): any[] => {
+    const done = new Set(
+      (db.prepare(`
+        SELECT usp.segmentId FROM user_segment_progress usp
+        JOIN project_segments ps ON ps.id = usp.segmentId
+        WHERE usp.userId = ? AND ps.projectId = ? AND usp.state = 'completed'
+      `).all(userId, segments[0]?.projectId ?? -1) as any[]).map(r => Number(r.segmentId))
+    );
+    return segments.filter(seg => seg.isPublished).map(seg => {
+      if (seg.isLocked) {
+        return { ...seg, content: '', contentZh: '', contentDe: '', quizzes: [], quizzesZh: [], quizzesDe: [] };
+      }
+      const completed = done.has(Number(seg.id));
+      const wrong = completed ? {} : wrongCounts(userId, 'segment', seg.id);
+      const shown = (list: any) => (Array.isArray(list) ? list : []).slice(0, MAX_SEGMENT_QUIZZES).map((q: any, i: number) =>
+        completed || (wrong[String(i)] || 0) >= WRONG_TRIES_FOR_PENALTY
+          ? { ...withoutAnswer(q), ...revealAnswer(q) }
+          : withoutAnswer(q));
+      return { ...seg, quizzes: shown(seg.quizzes), quizzesZh: shown(seg.quizzesZh), quizzesDe: shown(seg.quizzesDe) };
+    });
+  };
+
+  // Whether `user` may open project `projectId` right now. Teachers always
+  // may; a student only when its building is visible to them and its door is
+  // not locked.
+  const canOpenProject = (user: AuthRequest['user'], projectId: string | number): boolean => {
+    if (!user) return false;
+    if (isRealTeacher(user)) return true;
+    const project = db.prepare('SELECT id, buildingId FROM projects WHERE id = ?').get(projectId) as any;
+    if (!project) return false;
+    if (!isBuildingVisibleTo(user.id, project.buildingId)) return false;
+    const state = projectStatesFor(user.id, project.buildingId).get(Number(project.id));
+    return !!state && state !== 'locked';
+  };
+
+  // Sends the refusal and returns false when the project is not open to the user.
+  const requireProjectOpen = (req: AuthRequest, res: Response, projectId: string | number): boolean => {
+    if (canOpenProject(req.user, projectId)) return true;
+    res.status(403).json({ success: false, message: 'Diese Lektion ist noch gesperrt.' });
+    return false;
+  };
+
+  // A published, not teacher-locked segment of an open project, or null (after
+  // sending the refusal).
+  const requireOpenSegment = (req: AuthRequest, res: Response, segmentId: string | number): any | null => {
+    const seg = db.prepare('SELECT id, projectId, quizzes, isLocked FROM project_segments WHERE id = ? AND isPublished = 1').get(segmentId) as any;
+    if (!seg) {
+      res.status(404).json({ success: false, message: 'Segment not found' });
+      return null;
+    }
+    if (!requireProjectOpen(req, res, seg.projectId)) return null;
+    if (seg.isLocked && !isRealTeacher(req.user)) {
+      res.status(403).json({ success: false, message: 'Dieser Abschnitt ist gesperrt.' });
+      return null;
+    }
+    return seg;
+  };
+
   // Get visible buildings for a student
   app.get('/api/student/buildings/:userId', authMiddleware, studentSelfOnly, (req: AuthRequest, res: Response) => {
     const { userId } = req.params;
@@ -1026,11 +1130,7 @@ async function startServer() {
       return res.status(403).json({ error: 'Building not available' });
     }
     const projects = db.prepare('SELECT * FROM projects WHERE buildingId = ? ORDER BY orderIndex ASC').all(buildingId) as any[];
-    // Heal any project whose segments are all done but whose project state lags behind.
-    projects.forEach(p => syncProjectCompletion(userId, p.id));
-    const progress = db.prepare('SELECT * FROM user_progress WHERE userId = ?').all(userId) as any[];
-
-    let previousCompleted = true;
+    const states = projectStatesFor(userId, buildingId);
 
     // Which homework the student already handed in — drives the door badge.
     const handedIn = new Set(
@@ -1050,22 +1150,7 @@ async function startServer() {
         p.homeworkSubmitted = handedIn.has(p.id);
         p.homeworkPassed = passedHomework.has(p.id);
       }
-      const prog = progress.find(pr => pr.projectId === p.id);
-      let state = 'locked';
-
-      if (p.isLocked) {
-        state = 'locked';
-      } else if (prog) {
-        state = prog.state;
-      } else if (!previousCompleted) {
-        state = 'locked';
-      } else {
-        state = 'unlocked';
-      }
-
-      previousCompleted = state === 'completed';
-
-      return { ...p, state };
+      return { ...p, state: states.get(Number(p.id)) || 'locked' };
     });
 
     res.json(result);
@@ -1075,6 +1160,11 @@ async function startServer() {
   app.post('/api/student/projects/:projectId/start', authMiddleware, studentSelfOnly, (req: AuthRequest, res: Response) => {
     const { projectId } = req.params;
     const { userId } = req.body;
+    if (!userId) {
+      res.status(400).json({ success: false, message: 'userId required' });
+      return;
+    }
+    if (!requireProjectOpen(req, res, projectId)) return;
 
     const existing = db.prepare('SELECT * FROM user_progress WHERE userId = ? AND projectId = ?').get(userId, projectId) as any;
     if (!existing) {
@@ -1091,6 +1181,11 @@ async function startServer() {
   app.post('/api/student/projects/:projectId/complete', authMiddleware, studentSelfOnly, (req: AuthRequest, res: Response) => {
     const { projectId } = req.params;
     const { userId } = req.body;
+    if (!userId) {
+      res.status(400).json({ success: false, message: 'userId required' });
+      return;
+    }
+    if (!requireProjectOpen(req, res, projectId)) return;
     const noScore = !!req.body.noScore || projectHasPenalty(userId, projectId);
 
     // Homework lessons cannot be finished before the file was handed in — the
@@ -1098,6 +1193,24 @@ async function startServer() {
     if (isHomeworkProject(projectId) && !hasHandedInHomework(userId, projectId)) {
       res.status(403).json({ success: false, message: 'Bitte zuerst die Hausaufgabe abgeben.' });
       return;
+    }
+
+    // Without an interactive version the lesson is its article: it is finished
+    // by completing every published segment (whose quizzes the server grades),
+    // not by calling this route directly.
+    const proj = db.prepare('SELECT id, interactiveWidgetId, lessonDisplay FROM projects WHERE id = ?').get(projectId) as any;
+    if (!hasActiveInteractiveVersion(proj, getLessonWidgetIds())) {
+      const open = db.prepare(`
+        SELECT COUNT(*) AS c FROM project_segments ps
+        WHERE ps.projectId = ? AND ps.isPublished = 1 AND NOT EXISTS (
+          SELECT 1 FROM user_segment_progress usp
+          WHERE usp.segmentId = ps.id AND usp.userId = ? AND usp.state = 'completed'
+        )
+      `).get(projectId, userId) as { c: number };
+      if (open.c > 0) {
+        res.status(403).json({ success: false, message: 'Bitte zuerst alle Abschnitte abschließen.' });
+        return;
+      }
     }
 
     const existing = db.prepare('SELECT * FROM user_progress WHERE userId = ? AND projectId = ?').get(userId, projectId) as any;
@@ -1125,6 +1238,8 @@ async function startServer() {
   // Get single project
   app.get('/api/projects/:id', authMiddleware, (req: AuthRequest, res: Response) => {
     const project = db.prepare('SELECT * FROM projects WHERE id = ?').get(req.params.id) as any;
+    const asStudent = !isRealTeacher(req.user);
+    if (project && asStudent && !requireProjectOpen(req, res, project.id)) return;
     if (project) {
       try { project.tags = JSON.parse(project.tags); } catch { project.tags = []; }
       try { project.homeworkChecks = JSON.parse(project.homeworkChecks); } catch { project.homeworkChecks = []; }
@@ -1153,7 +1268,7 @@ async function startServer() {
            seg.quizzesDe = [];
          }
       });
-      project.segments = segments;
+      project.segments = asStudent ? studentSegments(req.user!.id, segments) : segments;
 
       // The interactive version is lesson content too, so it stays closed
       // exactly as long as the article does.
@@ -1182,6 +1297,7 @@ async function startServer() {
   // Get single project progress
   app.get('/api/student/projects/:projectId/progress/:userId', authMiddleware, studentSelfOnly, (req: AuthRequest, res: Response) => {
     const { projectId, userId } = req.params;
+    if (!requireProjectOpen(req, res, projectId)) return;
     syncProjectCompletion(userId, projectId);
     const prog = db.prepare('SELECT * FROM user_progress WHERE userId = ? AND projectId = ?').get(userId, projectId) as any;
     
@@ -1213,20 +1329,20 @@ async function startServer() {
   // segment again is not counted.
   app.post('/api/student/segments/:segmentId/check', authMiddleware, studentSelfOnly, (req: AuthRequest, res: Response) => {
     const { segmentId } = req.params;
-    const { userId, answers } = req.body;
-    const seg = db.prepare('SELECT id, projectId, quizzes FROM project_segments WHERE id = ? AND isPublished = 1').get(segmentId) as any;
-    if (!seg || !userId) {
-      res.status(404).json({ success: false, message: 'Segment not found' });
+    const { userId } = req.body;
+    if (!userId) {
+      res.status(400).json({ success: false, message: 'userId required' });
       return;
     }
+    const seg = requireOpenSegment(req, res, segmentId);
+    if (!seg) return;
     if (isHomeworkProject(seg.projectId) && !hasHandedInHomework(userId, seg.projectId)) {
       res.status(403).json({ success: false, message: 'Bitte zuerst die Hausaufgabe abgeben.' });
       return;
     }
-    let quizzes: any[] = [];
-    try { quizzes = JSON.parse(seg.quizzes); } catch { quizzes = []; }
-    quizzes = (Array.isArray(quizzes) ? quizzes : []).slice(0, MAX_SEGMENT_QUIZZES);
-    const results = gradeAnswers(quizzes, answers && typeof answers === 'object' ? answers : {});
+    const quizzes = segmentQuizzes(seg);
+    const answers = req.body.answers && typeof req.body.answers === 'object' ? req.body.answers : {};
+    const results = gradeAnswers(quizzes, answers);
 
     const done = db.prepare(
       "SELECT 1 FROM user_segment_progress WHERE userId = ? AND segmentId = ? AND state = 'completed'"
@@ -1236,7 +1352,20 @@ async function startServer() {
         results.forEach((ok, i) => { if (ok === false) recordWrongAnswer(userId, 'segment', seg.id, String(i)); });
       })();
     }
-    res.json({ success: true, results, wrongAttempts: wrongCounts(userId, 'segment', seg.id) });
+    const wrongAttempts = wrongCounts(userId, 'segment', seg.id);
+    // The classroom no longer has the answer key: it gets, per question, which
+    // picks were wrong, and the answer once it was found or needed two tries.
+    const reveal: Record<number, ReturnType<typeof revealAnswer>> = {};
+    quizzes.forEach((q, i) => {
+      if (done || results[i] === true || (wrongAttempts[String(i)] || 0) >= WRONG_TRIES_FOR_PENALTY) reveal[i] = revealAnswer(q);
+    });
+    res.json({
+      success: true,
+      results,
+      wrongPicks: quizzes.map((q, i) => wrongPicks(q, cleanAnswer(answers[i]))),
+      reveal,
+      wrongAttempts,
+    });
   });
 
   // One answer in the quiz of an interactive lesson (Student). The page grades
@@ -1250,6 +1379,7 @@ async function startServer() {
       res.status(404).json({ success: false, message: 'Project not found' });
       return;
     }
+    if (!requireProjectOpen(req, res, project.id)) return;
     const done = db.prepare(
       "SELECT 1 FROM user_progress WHERE userId = ? AND projectId = ? AND state = 'completed'"
     ).get(userId, projectId);
@@ -1264,6 +1394,7 @@ async function startServer() {
   const MAX_LESSON_STATE = 20000;
   app.get('/api/student/projects/:projectId/lesson-state/:userId', authMiddleware, studentSelfOnly, (req: AuthRequest, res: Response) => {
     const { projectId, userId } = req.params;
+    if (!requireProjectOpen(req, res, projectId)) return;
     const row = db.prepare('SELECT state FROM interactive_lesson_state WHERE userId = ? AND projectId = ?').get(userId, projectId) as any;
     res.json({ state: row ? row.state : null });
   });
@@ -1276,6 +1407,7 @@ async function startServer() {
       res.status(404).json({ success: false, message: 'Project not found' });
       return;
     }
+    if (!requireProjectOpen(req, res, project.id)) return;
     if (state === null) {
       db.prepare('DELETE FROM interactive_lesson_state WHERE userId = ? AND projectId = ?').run(userId, project.id);
       res.json({ success: true });
@@ -1301,15 +1433,30 @@ async function startServer() {
   app.post('/api/student/segments/:segmentId/complete', authMiddleware, studentSelfOnly, (req: AuthRequest, res: Response) => {
     const { segmentId } = req.params;
     const { userId } = req.body;
+    if (!userId) {
+      res.status(400).json({ success: false, message: 'userId required' });
+      return;
+    }
+    const owner = requireOpenSegment(req, res, segmentId);
+    if (!owner) return;
     const noScore = !!req.body.noScore || segmentHasPenalty(userId, segmentId);
 
-    const owner = db.prepare('SELECT projectId FROM project_segments WHERE id = ?').get(segmentId) as any;
-    if (owner && isHomeworkProject(owner.projectId) && !hasHandedInHomework(userId, owner.projectId)) {
+    if (isHomeworkProject(owner.projectId) && !hasHandedInHomework(userId, owner.projectId)) {
       res.status(403).json({ success: false, message: 'Bitte zuerst die Hausaufgabe abgeben.' });
       return;
     }
 
     const existing = db.prepare('SELECT * FROM user_segment_progress WHERE userId = ? AND segmentId = ?').get(userId, segmentId) as any;
+    // A segment with a quiz is completed by answering all of it right; the
+    // answers are graded here again, so skipping the quiz earns nothing.
+    if (!existing) {
+      const quizzes = segmentQuizzes(owner);
+      const answers = req.body.answers && typeof req.body.answers === 'object' ? req.body.answers : {};
+      if (quizzes.length > 0 && !gradeAnswers(quizzes, answers).every(ok => ok === true)) {
+        res.status(400).json({ success: false, message: 'Bitte zuerst alle Fragen richtig beantworten.' });
+        return;
+      }
+    }
     if (!existing) {
       db.prepare('INSERT INTO user_segment_progress (userId, segmentId, state) VALUES (?, ?, ?)').run(userId, segmentId, 'completed');
     }
@@ -1344,6 +1491,7 @@ async function startServer() {
       res.status(404).json({ error: 'Not found' });
       return;
     }
+    if (!requireProjectOpen(req, res, project.id)) return;
     const status = buildHomeworkStatus(userId, project);
     const history = (db.prepare(
       'SELECT * FROM homework_submissions WHERE userId = ? AND projectId = ? ORDER BY createdAt DESC, id DESC LIMIT 20'
@@ -1374,6 +1522,11 @@ async function startServer() {
       if (!project) {
         cleanUp();
         res.status(404).json({ success: false, message: 'Projekt nicht gefunden.' });
+        return;
+      }
+      if (!canOpenProject(req.user, project.id)) {
+        cleanUp();
+        res.status(403).json({ success: false, message: 'Diese Lektion ist noch gesperrt.' });
         return;
       }
       if (project.projectType !== 'homework') {
@@ -1524,6 +1677,7 @@ async function startServer() {
   // Current student's hand-in for a project, if any.
   app.get('/api/student/projects/:projectId/assignment/:userId', authMiddleware, studentSelfOnly, (req: AuthRequest, res: Response) => {
     const { projectId, userId } = req.params;
+    if (!requireProjectOpen(req, res, projectId)) return;
     const row = db.prepare(
       'SELECT * FROM assignment_submissions WHERE userId = ? AND projectId = ?'
     ).get(userId, projectId);
@@ -1553,6 +1707,7 @@ async function startServer() {
       res.status(404).json({ success: false, message: 'Projekt nicht gefunden.' });
       return;
     }
+    if (!requireProjectOpen(req, res, project.id)) return;
     // Without instructions the teacher never enabled the assignment, so there
     // is nothing to hand in — and no coin to earn.
     if (!hasAssignmentInstructions(project.assignmentInstructions)) {
@@ -2091,7 +2246,7 @@ async function startServer() {
   // ─── Projects CRUD (Teacher) ─────────────────────────────────────
 
   // Get all projects
-  app.get('/api/projects', authMiddleware, (req: AuthRequest, res: Response) => {
+  app.get('/api/projects', authMiddleware, teacherOnly, (req: AuthRequest, res: Response) => {
     const projects = db.prepare('SELECT p.*, b.name as buildingName FROM projects p LEFT JOIN buildings b ON p.buildingId = b.id ORDER BY p.buildingId ASC, p.orderIndex ASC').all() as any[];
     const lessonWidgetIds = getLessonWidgetIds();
 

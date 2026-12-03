@@ -14,9 +14,36 @@ export const WRONG_TRIES_FOR_PENALTY = 2;
 // Article quizzes show at most this many questions per segment.
 export const MAX_SEGMENT_QUIZZES = 5;
 
+// The correct option(s); questions saved before multi-select default to option 0.
+export function answerKey(quiz: GradableQuiz): number[] {
+  return quiz.correctOptionIndices || [quiz.correctOptionIndex ?? 0];
+}
+
+// What a student may see of a question before answering it: everything but
+// the answer key and the explanation (which usually gives the answer away).
+export function withoutAnswer<T extends GradableQuiz & { explanation?: string }>(quiz: T) {
+  const { correctOptionIndex: _a, correctOptionIndices: _b, explanation: _c, ...rest } = quiz;
+  return rest;
+}
+
+// What is revealed once a question was answered right or needed two wrong tries.
+export function revealAnswer(quiz: GradableQuiz & { explanation?: string }): { correctOptionIndices: number[]; explanation?: string } {
+  return quiz.explanation
+    ? { correctOptionIndices: answerKey(quiz), explanation: quiz.explanation }
+    : { correctOptionIndices: answerKey(quiz) };
+}
+
+// The picked options that are wrong, so the classroom can mark them red
+// without knowing the answer key.
+export function wrongPicks(quiz: GradableQuiz, ans: QuizAnswer): number[] {
+  if (ans === undefined || ans === null) return [];
+  const key = answerKey(quiz);
+  return (Array.isArray(ans) ? ans : [ans]).filter(i => !key.includes(i));
+}
+
 export function isQuizCorrect(quiz: GradableQuiz, ans: QuizAnswer): boolean {
   if (ans === undefined || ans === null) return false;
-  const correctIndices = quiz.correctOptionIndices || [quiz.correctOptionIndex ?? 0];
+  const correctIndices = answerKey(quiz);
   if (Array.isArray(ans)) {
     if (ans.length !== correctIndices.length) return false;
     return ans.every(idx => correctIndices.includes(idx));

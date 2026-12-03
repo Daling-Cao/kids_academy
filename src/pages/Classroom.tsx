@@ -11,7 +11,6 @@ import AssignmentPanel from '../components/AssignmentPanel';
 import AskTeacherDialog from '../components/AskTeacherDialog';
 import type { User, Project, Quiz, HomeworkStatus, AssignmentSubmission } from '../types';
 import { useI18n } from '../i18n';
-import { isQuizCorrect } from '../lib/quizScoring';
 
 export default function Classroom({ user }: { user: User }) {
   const { t } = useI18n();
@@ -23,6 +22,10 @@ export default function Classroom({ user }: { user: User }) {
   const [segmentAnswers, setSegmentAnswers] = useState<Record<number, Record<number, number | number[]>>>({});
   const [segmentShowResults, setSegmentShowResults] = useState<Record<number, boolean>>({});
   const [quizWrongAttempts, setQuizWrongAttempts] = useState<Record<number, Record<number, number>>>({});
+  // The server grades the quizzes; students never receive the answer key up front.
+  // Per segment: the result of the last check, and the answers revealed so far.
+  const [quizFeedback, setQuizFeedback] = useState<Record<number, { results: (boolean | null)[]; wrongPicks: number[][] }>>({});
+  const [quizReveal, setQuizReveal] = useState<Record<number, Record<number, { correctOptionIndices: number[]; explanation?: string }>>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [showCoinAnimation, setShowCoinAnimation] = useState(false);
@@ -66,6 +69,8 @@ export default function Classroom({ user }: { user: User }) {
     setInteractiveAtEnd(null);
     setReplayKey(0);
     setPracticeSegs({});
+    setQuizFeedback({});
+    setQuizReveal({});
   }, [id]);
 
   // Where the learner is inside the interactive page (KidsAcademy.saveState /
@@ -235,13 +240,15 @@ export default function Classroom({ user }: { user: User }) {
     setSegmentAnswers(prev => ({ ...prev, [segId]: {} }));
     setSegmentShowResults(prev => ({ ...prev, [segId]: false }));
     setQuizWrongAttempts(prev => ({ ...prev, [segId]: {} }));
+    setQuizFeedback(prev => ({ ...prev, [segId]: { results: [], wrongPicks: [] } }));
   };
 
   const handleCompleteSegment = async (segmentId: number) => {
     try {
       const res = await enqueue(() => authFetch(`/api/student/segments/${segmentId}/complete`, {
         method: 'POST',
-        body: JSON.stringify({ userId: user.id })
+        // The server grades the answers again before it counts the segment.
+        body: JSON.stringify({ userId: user.id, answers: segmentAnswers[segmentId] || {} })
       }));
       const data = await res.json();
       if (data.success) {
@@ -302,37 +309,35 @@ export default function Classroom({ user }: { user: User }) {
     });
   };
 
+  // Only the result of the last check counts, and only while it is shown.
   const checkSegmentAllCorrect = (segment: any, activeQuizzes: Quiz[]) => {
     if (!activeQuizzes || activeQuizzes.length === 0) return true;
-    const segAns = segmentAnswers[segment.id] || {};
-    return checkSegmentAllAnswered(segment, activeQuizzes) && activeQuizzes.every((q, i) => isQuizCorrect(q, segAns[i]));
+    const results = quizFeedback[segment.id]?.results || [];
+    return checkSegmentAllAnswered(segment, activeQuizzes) && activeQuizzes.every((_, i) => results[i] === true);
   };
 
-  const handleCheckAnswers = (segId: number, activeQuizzes: Quiz[]) => {
+  // The server grades the answers, counts wrong tries (not when practising a
+  // completed segment), and reveals answers that were found or needed two tries.
+  const handleCheckAnswers = (segId: number) => {
     const segAns = segmentAnswers[segId] || {};
-    setQuizWrongAttempts(prev => {
-      const segAttempts = { ...(prev[segId] || {}) };
-      activeQuizzes.forEach((q, i) => {
-        if (!isQuizCorrect(q, segAns[i])) {
-          segAttempts[i] = (segAttempts[i] || 0) + 1;
-        }
-      });
-      return { ...prev, [segId]: segAttempts };
-    });
-    setSegmentShowResults(prev => ({ ...prev, [segId]: true }));
-    // Practising a completed segment is not counted anywhere.
-    if (segmentProgress[segId] === 'completed') return;
-    // The server grades the same answers and keeps the count across reloads.
     enqueue(() => authFetch(`/api/student/segments/${segId}/check`, {
       method: 'POST',
       body: JSON.stringify({ userId: user.id, answers: segAns })
     }))
       .then(res => (res.ok ? res.json() : null))
       .then(data => {
-        if (data?.wrongAttempts) setQuizWrongAttempts(prev => ({ ...prev, [segId]: data.wrongAttempts }));
+        if (!data?.success) return;
+        // Answers changed while the check was on its way: this result is stale.
+        if (segmentAnswersRef.current[segId] !== segAns) return;
+        setQuizFeedback(prev => ({ ...prev, [segId]: { results: data.results || [], wrongPicks: data.wrongPicks || [] } }));
+        setQuizReveal(prev => ({ ...prev, [segId]: { ...(prev[segId] || {}), ...(data.reveal || {}) } }));
+        if (data.wrongAttempts) setQuizWrongAttempts(prev => ({ ...prev, [segId]: data.wrongAttempts }));
+        setSegmentShowResults(prev => ({ ...prev, [segId]: true }));
       })
       .catch(err => console.error('Failed to check answers', err));
   };
+  const segmentAnswersRef = useRef(segmentAnswers);
+  segmentAnswersRef.current = segmentAnswers;
 
   const sanitize = (html: string) => {
     const cleaned = DOMPurify.sanitize(html);
@@ -656,11 +661,19 @@ export default function Classroom({ user }: { user: User }) {
                       <div className="space-y-8">
                         {segQuizzes.map((quiz, qIndex) => {
                           const quizAns = (segmentAnswers[segId] || {})[qIndex];
-                          const quizCorrect = isQuizCorrect(quiz, quizAns);
+                          const feedback = quizFeedback[segId];
+                          const quizCorrect = feedback?.results?.[qIndex] === true;
+                          // The answer key, once known: completed segments bring it along,
+                          // otherwise it arrives with a check (found, or two wrong tries).
+                          const revealed = quizReveal[segId]?.[qIndex];
+                          const answerKey = revealed?.correctOptionIndices
+                            || quiz.correctOptionIndices
+                            || (quiz.correctOptionIndex !== undefined ? [quiz.correctOptionIndex] : null);
+                          const explanation = revealed?.explanation ?? quiz.explanation;
                           const wrongAttempts = (quizWrongAttempts[segId] || {})[qIndex] || 0;
                           // 答对或连续两次答错后才揭示正确答案
                           const revealCorrect = quizLocked || (showResults && quizCorrect) || wrongAttempts >= 2;
-                          const showExplanation = !!quiz.explanation && (quizLocked || (showResults && quizCorrect));
+                          const showExplanation = !!explanation && (quizLocked || (showResults && quizCorrect));
 
                           return (
                           <div key={qIndex} className="bg-white p-8 rounded-2xl shadow-sm border border-stone-100">
@@ -685,15 +698,17 @@ export default function Classroom({ user }: { user: User }) {
                               {quiz.options.map((opt: string, oIndex: number) => {
                                 const ans = quizAns;
                                 const isSelected = Array.isArray(ans) ? ans.includes(oIndex) : ans === oIndex;
-                                const correctIndices = quiz.correctOptionIndices || [quiz.correctOptionIndex ?? 0];
-                                const isCorrect = correctIndices.includes(oIndex);
+                                const isCorrect = !!answerKey && answerKey.includes(oIndex);
                                 const showCorrectness = showResults || quizLocked;
+                                const isWrongPick = isSelected && (showResults && feedback
+                                  ? (feedback.wrongPicks?.[qIndex] || []).includes(oIndex)
+                                  : !!answerKey && !isCorrect);
 
                                 let btnClass = "text-left px-6 py-4 rounded-xl border-2 transition-all font-medium text-lg ";
                                 if (revealCorrect && isCorrect) {
                                   btnClass += "bg-green-50 border-green-500 text-green-800";
                                 } else if (showCorrectness) {
-                                  if (isSelected && !isCorrect) {
+                                  if (isWrongPick) {
                                     btnClass += "bg-red-50 border-red-500 text-red-800";
                                   } else if (isSelected) {
                                     // 多选题部分正确时不泄露该选项是否正确
@@ -735,7 +750,7 @@ export default function Classroom({ user }: { user: User }) {
                                           {opt && <span>{opt}</span>}
                                         </span>
                                         {revealCorrect && isCorrect && <CheckCircle2 className="text-green-500 shrink-0" size={24} />}
-                                        {showCorrectness && isSelected && !isCorrect && <XCircle className="text-red-500 shrink-0" size={24} />}
+                                        {showCorrectness && isWrongPick && <XCircle className="text-red-500 shrink-0" size={24} />}
                                       </div>
                                   </button>
                                 );
@@ -754,7 +769,7 @@ export default function Classroom({ user }: { user: User }) {
                             {showExplanation && (
                               <div className="mt-6 ml-14 bg-green-50 border-2 border-green-200 rounded-xl px-5 py-4">
                                 <div className="font-bold text-green-800 mb-1">💡 {t.quizExplanation}</div>
-                                <div className="prose prose-green max-w-none text-green-900" dangerouslySetInnerHTML={{ __html: sanitize(quiz.explanation!) }} />
+                                <div className="prose prose-green max-w-none text-green-900" dangerouslySetInnerHTML={{ __html: sanitize(explanation!) }} />
                               </div>
                             )}
                           </div>
@@ -776,7 +791,7 @@ export default function Classroom({ user }: { user: User }) {
                       {!quizLocked && (
                         <div className="mt-8 flex justify-center">
                           <button
-                            onClick={() => handleCheckAnswers(segId, segQuizzes)}
+                            onClick={() => handleCheckAnswers(segId)}
                             disabled={!isAllAnswered}
                             className={`px-10 py-4 rounded-2xl font-bold text-lg transition-all shadow-md ${isAllAnswered
                                 ? 'bg-orange-500 text-white hover:bg-orange-600 hover:shadow-lg hover:-translate-y-0.5'
