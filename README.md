@@ -57,6 +57,21 @@ KidsAcademy is a modern, gamified learning platform designed for kids. It combin
    ```
    Open [http://localhost:3000](http://localhost:3000) in your browser.
 
+### Code layout
+- `server.ts` builds the Express app; routes live in `server/routes/*.ts`, shared server helpers in `server/*.ts`.
+- `src/db.ts` creates the database and applies migrations (`src/lib/migrations.ts`).
+- `src/` is the React frontend (plus shared pure logic in `src/lib/`).
+
+### Checks
+```bash
+npm run lint       # type check
+npm test           # unit tests
+npm run test:api   # API tests: start the real server on a temporary database
+npm run build      # frontend build
+```
+GitHub Actions runs all four on every push to `main` and on pull requests (`.github/workflows/ci.yml`).
+`tests/api/routeGuards.test.ts` lists which routes are public and which students may use; every other route must stay teacher-only, so a new student route has to be added to that list.
+
 ## 📝 Homework projects
 
 A project has a type: **normal lesson** or **homework** (set in the project editor).
