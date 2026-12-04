@@ -65,7 +65,7 @@ export function StudentPreviewButton() {
       {open && !pending && (
         <div className="absolute right-0 z-40 mt-2 w-72 rounded-2xl border-2 border-violet-100 bg-white p-3 shadow-xl">
           <p className="mb-2 px-1 text-xs text-stone-500">
-            Du wechselst zu einem neuen Test-Schüler ohne Fortschritt. Beim Zurückwechseln wird er samt Fortschritt gelöscht.
+            Du wechselst zu einem neuen Test-Schüler ohne Fortschritt. Alle Lektionen sind für ihn offen, auch gesperrte. Beim Zurückwechseln wird er samt Fortschritt gelöscht.
           </p>
           <button
             onClick={() => start(null)}
@@ -112,7 +112,7 @@ export function StudentPreviewBanner() {
   return (
     <div className="flex flex-wrap items-center justify-center gap-3 bg-violet-600 px-4 py-2 text-sm text-white">
       <span className="font-bold">👀 Testmodus: Du siehst die Seite als Test-Schüler.</span>
-      <span className="opacity-80">Fortschritt und Abgaben werden beim Zurückwechseln gelöscht.</span>
+      <span className="opacity-80">Alle Lektionen sind offen. Fortschritt und Abgaben werden beim Zurückwechseln gelöscht.</span>
       <button
         onClick={stop}
         disabled={pending}

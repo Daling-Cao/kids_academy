@@ -23,8 +23,11 @@ export const isBuildingVisibleTo = (userId: string | number, buildingId: string 
 
 // The door state of every project in a building for one student: locked by
 // the teacher, otherwise the student's own progress, otherwise open once the
-// project before it is completed. The hallway shows exactly these states,
-// and every student route that serves or changes a project checks them.
+// project before it is completed. The hallway shows exactly these states, and
+// every student route that serves or changes a project checks them.
+// A teacher's test student (users.isPreview) finds every door open, teacher-
+// locked ones too, so a teacher can try any lesson without working through
+// the ones before it.
 export const projectStatesFor = (userId: string | number, buildingId: string | number): Map<number, string> => {
   const projects = db.prepare('SELECT id, isLocked FROM projects WHERE buildingId = ? ORDER BY orderIndex ASC').all(buildingId) as any[];
   // Heal any project whose segments are all done but whose project state lags behind.
@@ -33,11 +36,14 @@ export const projectStatesFor = (userId: string | number, buildingId: string | n
     (db.prepare('SELECT projectId, state FROM user_progress WHERE userId = ?').all(userId) as any[])
       .map(r => [Number(r.projectId), r.state as string])
   );
+  const isPreview = !!(db.prepare('SELECT isPreview FROM users WHERE id = ?').get(userId) as { isPreview: number } | undefined)?.isPreview;
   const states = new Map<number, string>();
   let previousCompleted = true;
   for (const p of projects) {
     const own = progress.get(Number(p.id));
-    const state = p.isLocked ? 'locked' : own ? own : previousCompleted ? 'unlocked' : 'locked';
+    const state = isPreview
+      ? own || 'unlocked'
+      : p.isLocked ? 'locked' : own ? own : previousCompleted ? 'unlocked' : 'locked';
     states.set(Number(p.id), state);
     previousCompleted = state === 'completed';
   }

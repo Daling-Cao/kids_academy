@@ -122,7 +122,13 @@ export async function startTestServer(): Promise<TestServer> {
         child.once('exit', () => resolve());
         child.kill();
       });
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+      // On Windows the database file can stay locked for a moment after the
+      // server exits; a leftover temp folder must not fail the tests.
+      try {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+      } catch (err) {
+        console.warn(`could not remove ${dir}:`, (err as Error).message);
+      }
     },
   };
 }
