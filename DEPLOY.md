@@ -278,6 +278,32 @@ chmod +x /var/www/kids-academy/deploy.sh
 /var/www/kids-academy/deploy.sh
 ```
 
+### 每周自动更新（可选）
+
+`scripts/weekly-deploy.sh` 由 cron 定时运行，每次会：
+
+1. 检查 `origin/main` 有没有新的 commit，没有就直接结束；
+2. 确认服务器上没有未提交的改动，并且该 commit 的 GitHub CI 已通过，否则不部署；
+3. 备份数据库（包括 WAL 中的最新数据），只保留最近 8 个 `weekly_*.sqlite`；
+4. 更新代码、`npm ci`、构建、重启，并确认后端正常响应。
+
+先手动运行一次，确认成功：
+
+```bash
+/var/www/kids-academy/scripts/weekly-deploy.sh
+```
+
+再运行 `crontab -e`，加入下面这行（每周日 03:00，服务器时区）：
+
+```cron
+0 3 * * 0 /usr/bin/flock -n -o /tmp/kids-deploy.lock /var/www/kids-academy/scripts/weekly-deploy.sh >> /var/log/kids-deploy.log 2>&1
+```
+
+查看结果：`tail -n 50 /var/log/kids-deploy.log`
+
+> 脚本不会自动回滚，失败时也不会发通知。失败后下次运行会重试。
+> 上传的文件（`uploads/`、`widget-uploads/`、`homework-uploads/`）不在备份内。
+
 ### 如果数据库意外被清空（紧急恢复）
 
 备份文件保存在 `/var/backups/kids-academy/`，恢复方法：
@@ -286,10 +312,17 @@ chmod +x /var/www/kids-academy/deploy.sh
 # 查看所有备份
 ls -lh /var/backups/kids-academy/
 
-# 恢复最新备份（替换 TIMESTAMP 为实际时间戳）
-cp /var/backups/kids-academy/database_TIMESTAMP.sqlite /var/www/kids-academy/database.sqlite
-pm2 restart kids-academy
+# 先停止应用，并把现有数据库文件（包括 -wal 和 -shm）移走
+pm2 stop kids-academy
+mkdir -p /root/db-before-restore
+mv /var/www/kids-academy/database.sqlite* /root/db-before-restore/
+
+# 恢复备份（替换为实际文件名：database_* 或 weekly_*）
+cp /var/backups/kids-academy/BACKUP_FILE.sqlite /var/www/kids-academy/database.sqlite
+pm2 start kids-academy
 ```
+
+> 旧的 `database.sqlite-wal` 不能留在恢复后的数据库旁边，否则可能损坏数据。
 
 ### 数据库升级安全性说明
 
